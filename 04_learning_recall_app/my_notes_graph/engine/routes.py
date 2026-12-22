@@ -9,7 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from . import auth, elo, flow_scheduler, games, interleaving, network, quiz_factory, sync_bridge
+from . import auth, elo, flow_scheduler, games, graph, interleaving, network, quiz_factory, sync_bridge
 from . import background_question_factory as background_factory
 
 router = APIRouter()
@@ -129,6 +129,12 @@ def quiz_offline_deck(after_id: int = Query(default=0, ge=0, le=2**63 - 1),
         return sync_bridge.offline_deck(after_id=after_id, limit=limit, device_id=device_id)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
+
+
+@router.get("/api/graph/map")
+def knowledge_map() -> dict:
+    """Concepts, subjects and links for the Progress map, with current results."""
+    return graph.build()
 
 
 @router.get("/api/elo")

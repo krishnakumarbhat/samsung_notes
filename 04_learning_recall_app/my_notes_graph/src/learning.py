@@ -10,6 +10,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
+from engine.quality import SHOWN
 from src import gemini, memory, review
 
 SYSTEM = (
@@ -160,9 +161,9 @@ def bank_questions(sources: list[str], count: int, taken: list[dict]) -> list[di
     """Pick saved, already validated cards from the same notes; unanswered ones first."""
     try:
         with connection() as con:
-            rows = con.execute("""SELECT concept_id,topic_folder,source_pdf,page_num,cognitive_type,
+            rows = con.execute(f"""SELECT concept_id,topic_folder,source_pdf,page_num,cognitive_type,
                 question_md,options_json,correct_index,explanation_md FROM quiz_bank
-                WHERE explanation_md<>'' ORDER BY status='ANSWERED', RANDOM()""").fetchall()
+                WHERE explanation_md<>'' AND {SHOWN} ORDER BY status='ANSWERED', RANDOM()""").fetchall()
     except sqlite3.OperationalError:
         return []  # this database has no question bank yet
 
@@ -187,7 +188,9 @@ def bank_questions(sources: list[str], count: int, taken: list[dict]) -> list[di
         if question in seen or len(choices) != 4 or not in_scope(concept, folder, pdf):
             continue
         seen.add(question)
-        picked.append({"question": question, "options": list(map(str, choices)), "correct_index": answer,
+        order = random.sample(range(4), 4)  # saved cards mostly keep the answer in the first two places
+        picked.append({"question": question, "options": [str(choices[index]) for index in order],
+                       "correct_index": order.index(answer),
                        "explanation": explanation, "concept": concept[:150],
                        "error_tag": BANK_ERROR_TAGS.get(kind, ERROR_TAGS[2]), "option_error_tags": [],
                        "source": {"source": pdf, "page": page}, "selected": None, "marked": False})

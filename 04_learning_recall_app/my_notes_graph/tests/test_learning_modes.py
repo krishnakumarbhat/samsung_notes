@@ -97,7 +97,8 @@ class LearningModesTests(unittest.TestCase):
         self.assertEqual({q["source"]["source"] for q in exam["questions"]}, {"maths/a.pdf", "maths/c.pdf"})
         self.assertEqual([q["id"] for q in exam["questions"]], [1, 2])
         self.assertEqual(exam["from_bank"], 2)
-        self.assertTrue(learning.exam_answer(exam["id"], 1, 1, False)["feedback"]["correct"])
+        right = exam["questions"][0]["options"].index("b")  # choices are shown in random order
+        self.assertTrue(learning.exam_answer(exam["id"], 1, right, False)["feedback"]["correct"])
 
     def test_provider_error_uses_bank_but_still_surfaces_without_one(self):
         broken = patch.object(learning.gemini, "generate_json", side_effect=learning.gemini.GeminiError("down"))

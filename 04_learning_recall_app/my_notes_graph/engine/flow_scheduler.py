@@ -17,7 +17,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 
-from . import db, elo, fsrs_bridge, interleaving
+from . import db, elo, fsrs_bridge, graph, interleaving, quality
 
 ROTATION = ("INTUITION", "CALCULATION_STEP", "ADVERSARIAL_TRAP", "SYSTEM_APPLICATION")
 FLOW_DELTA = {1: 1.5, 2: 0.5, 3: 0.0, 4: -0.5, 5: -1.5}
@@ -34,6 +34,8 @@ W_OVERDUE = 2.0
 W_ELO_MATCH = 1.0
 W_TIER = 0.5
 W_RECYCLED = -0.75
+W_WEAK = 1.5         # concepts recently answered wrong come back sooner
+W_GIVEAWAY = 0.6     # cards whose right answer is obviously the longest come later
 TEMPERATURE = 0.45
 RECYCLE_REST_HOURS = 20.0
 DEVICE_LEASE_SECONDS = 900
@@ -247,6 +249,7 @@ def candidates(*, mode: str = "all", session_id: str = "default",
                 item["options"] = json.loads(item.pop("options_json", "[]") or "[]")
             except (TypeError, ValueError):
                 item["options"] = []
+        weak = graph.weak_concepts(connection)
         boosted = {str(row["concept_id"]) for row in connection.execute(
             """SELECT DISTINCT concept_id FROM session_weakness
                WHERE priority=1 AND resolved=1""")}
@@ -277,6 +280,9 @@ def candidates(*, mode: str = "all", session_id: str = "default",
                 2.0 * bool(item["evidence_quote"])
                 + W_BOOSTED * (str(item["concept_id"]) in boosted)
                 + W_OVERDUE * (float(item["concept_due"]) <= moment)
+                + W_WEAK * weak.get(str(item["concept_id"]), 0.0)
+                - W_GIVEAWAY * (len(item["options"]) == 4
+                                and quality.giveaway(item["options"], int(item["correct_index"])))
                 + W_ELO_MATCH * elo.match_score(chance, target)
                 + W_TIER * (1.0 - abs(int(item["difficulty_tier"]) - tier) / 4.0)
                 + W_RECYCLED * bool(item.get("recycled"))
@@ -450,6 +456,7 @@ def catalog(path: str | None = None) -> dict:
                    COUNT(e.quiz_id) AS grounded_count,
                    SUM(requires_scratchpad=0 AND e.quiz_id IS NOT NULL) AS grounded_travel_count
             FROM quiz_bank q LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+            WHERE """ + quality.SHOWN + """
             GROUP BY topic_folder,concept_id
             ORDER BY topic_folder COLLATE NOCASE, concept_id COLLATE NOCASE
         """).fetchall()
@@ -472,9 +479,9 @@ def stats(path: str | None = None) -> dict:
     connection = db.open_database(path)
     try:
         by_status = {row["status"]: row["n"] for row in connection.execute(
-            "SELECT status, COUNT(*) AS n FROM quiz_bank GROUP BY status")}
+            f"SELECT status, COUNT(*) AS n FROM quiz_bank WHERE {quality.SHOWN} GROUP BY status")}
         by_type = {row["cognitive_type"]: row["n"] for row in connection.execute(
-            "SELECT cognitive_type, COUNT(*) AS n FROM quiz_bank GROUP BY cognitive_type")}
+            f"SELECT cognitive_type, COUNT(*) AS n FROM quiz_bank WHERE {quality.SHOWN} GROUP BY cognitive_type")}
         reviews = int(connection.execute("SELECT COUNT(*) FROM flow_review_logs").fetchone()[0])
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         reviewed_today = int(connection.execute(

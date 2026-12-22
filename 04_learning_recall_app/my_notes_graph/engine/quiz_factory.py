@@ -27,7 +27,7 @@ from pathlib import Path
 from src.config import NOTES_DIR
 from src import local_index
 
-from . import db
+from . import db, quality
 from .gemini_batch import BatchAuthError, BatchError, BatchGemini
 
 COGNITIVE_TYPES = ("INTUITION", "CALCULATION_STEP", "ADVERSARIAL_TRAP", "SYSTEM_APPLICATION")
@@ -276,6 +276,13 @@ def validate_questions(payload: dict, target: Target,
             tier = int(tier)
         if not isinstance(tier, int) or not 1 <= tier <= 5:
             raise QuizSchemaError(f"question {index} has an invalid difficulty_tier")
+        if excerpts is not None:
+            if found := quality.problems(question_md, normalised_options, explanation_md):
+                raise QuizSchemaError(f"question {index}: {'; '.join(found)}")
+            if quality.POSITION.search(explanation_md):
+                raise QuizSchemaError(f"question {index} names an option by position, but options are shuffled")
+            if quality.giveaway(normalised_options, correct):
+                raise QuizSchemaError(f"question {index}: the correct option is much longer than the others")
         scratchpad = 1 if cognitive in SCRATCHPAD_TYPES else 0
         key = dedupe_key(target.concept_id, question_md)
         if key in seen:
@@ -320,8 +327,12 @@ def validate_questions(payload: dict, target: Target,
 SYSTEM_PROMPT = """You are a study-question author for a spaced-repetition tutor.
 Return only JSON. Every question must be answerable from the supplied note excerpt.
 Use KaTeX math delimiters: $for inline$ and $$for display$$. Never use \\( \\) or \\[ \\].
-Exactly four options, all distinct, exactly one correct. The explanation must show the
-step-by-step derivation, the intuition, and any shortcut trick."""
+Exactly four options, all distinct, exactly one correct.
+Test understanding, not wording: ask why, what happens if, what breaks, or which step fails.
+Each wrong option must be the result of one specific, realistic mistake a student makes with this
+idea (a dropped sign, a swapped definition, a rule used outside its conditions), never filler.
+The explanation must show the step-by-step derivation, the intuition, any shortcut trick, and
+name the mistake behind each wrong option by quoting its text."""
 
 
 def build_prompt(target: Target, chunks: list[Excerpt], types: list[str],
@@ -364,7 +375,12 @@ Rules:
 - For a transfer/application question, give all additional assumptions explicitly in the question.
 - Do not repeat or rephrase these previous questions: {json.dumps(previous or [], ensure_ascii=False)}
 - difficulty_tier is 1 (recall) to 5 (exam-hard).
-- The correct answer must not always be first.
+- Vary the position of the correct answer.
+- Keep all four options similar in length, detail and grammar; the correct one must not be the longest.
+- Never use "all of the above", "none of the above", "always" or "never" as a clue.
+- Options are shuffled for the learner: in the explanation quote an option, never write "Option B" or "option 2".
+- Ask about the subject itself, never about the author, publisher, dates, page or chapter titles of the note.
+- Include every number, formula and definition the learner needs inside the question.
 - Question text must stand alone: no "according to the excerpt".
 
 Note excerpts:

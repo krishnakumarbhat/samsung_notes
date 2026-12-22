@@ -19,7 +19,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from . import db
+from . import db, quality
 
 DIFFICULTY_TARGET = {"easy": 42, "medium": 34, "hard": 28}
 MIN_GIVENS = 17
@@ -255,11 +255,11 @@ def _concepts(connection, topic: str) -> list[dict]:
     clause = ""
     params: list[object] = []
     if topic:
-        clause = "WHERE COALESCE(NULLIF(topic_folder,''),'(unfiled)')=?"
+        clause = "AND COALESCE(NULLIF(topic_folder,''),'(unfiled)')=?"
         params.append(topic)
     rows = connection.execute(
         f"""SELECT concept_id, COUNT(*) AS n, MAX(explanation_md) AS hint
-            FROM quiz_bank {clause}
+            FROM quiz_bank WHERE {quality.SHOWN} {clause}
             GROUP BY concept_id ORDER BY n DESC, concept_id ASC""",
         params,
     ).fetchall()
@@ -271,9 +271,9 @@ def topics(path: str | None = None) -> list[dict]:
     connection = db.open_database(path)
     try:
         rows = connection.execute(
-            """SELECT COALESCE(NULLIF(topic_folder,''),'(unfiled)') AS topic,
+            f"""SELECT COALESCE(NULLIF(topic_folder,''),'(unfiled)') AS topic,
                       COUNT(*) AS questions
-               FROM quiz_bank GROUP BY topic ORDER BY questions DESC, topic ASC"""
+               FROM quiz_bank WHERE {quality.SHOWN} GROUP BY topic ORDER BY questions DESC, topic ASC"""
         ).fetchall()
         result = []
         for row in rows:
@@ -323,7 +323,7 @@ def sudoku(topic: str = "", *, difficulty: str = "medium",
 # ------------------------------------------------------------------ trap hunt
 def _trap_rows(connection, topic: str):
     """Desk-free adversarial rows for one topic (or the whole bank)."""
-    clause = "cognitive_type='ADVERSARIAL_TRAP' AND requires_scratchpad=0"
+    clause = f"cognitive_type='ADVERSARIAL_TRAP' AND requires_scratchpad=0 AND {quality.SHOWN}"
     params: list[object] = []
     if topic:
         clause += " AND COALESCE(NULLIF(topic_folder,''),'(unfiled)')=?"
@@ -386,7 +386,7 @@ def trap_hunt(topic: str = "", limit: int = 12, *, seed: int | None = None,
 # --------------------------------------------------------------- concept match
 def _match_candidates(connection, topic: str) -> list[dict]:
     """Distinct concept/clue pairs, preferring the first explanation per concept."""
-    clause = "explanation_md<>''"
+    clause = f"explanation_md<>'' AND {quality.SHOWN}"
     params: list[object] = []
     if topic:
         clause += " AND COALESCE(NULLIF(topic_folder,''),'(unfiled)')=?"

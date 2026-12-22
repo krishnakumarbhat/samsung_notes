@@ -18,6 +18,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from pydantic import BaseModel, Field
 
@@ -209,8 +210,24 @@ class LanTokenGuard:
         await response(scope, receive, send)
 
 
+class CompressText:
+    """Gzip API and app text only; PDFs keep byte ranges and images are already small."""
+
+    def __init__(self, application) -> None:
+        self.plain = application
+        self.packed = GZipMiddleware(application, minimum_size=700, compresslevel=6)
+
+    async def __call__(self, scope, receive, send) -> None:
+        """Send one request through the compressing or the plain path."""
+        path = scope.get("path", "")
+        text = path == "/" or path.endswith((".js", ".css", ".html")) or (
+            path.startswith("/api/") and not path.startswith("/api/vault/"))
+        await (self.packed if text and scope["type"] == "http" else self.plain)(scope, receive, send)
+
+
 app.add_middleware(LanTokenGuard)
 app.add_middleware(LanHostGuard)
+app.add_middleware(CompressText)
 
 
 @app.middleware("http")
