@@ -7,7 +7,8 @@ PROJECT_ROOT = ROOT.parents[1]
 DATA = ROOT / "data"
 VAULT = DATA / "vault"
 SVG_DIR = VAULT / "svg"
-RECALL_DB = DATA / "recall.sqlite"
+# One switch for every part of the app, so a test copy can never write to the live database.
+RECALL_DB = Path(os.environ.get("RECALL_DB_PATH") or DATA / "recall.sqlite")
 LEGACY_MEMORY_DB = DATA / "memory.db"
 CHROMA_DIR = DATA / "chroma"
 

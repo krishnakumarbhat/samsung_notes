@@ -46,3 +46,16 @@ class HybridStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_one_setting_moves_every_part_of_the_app_to_another_database(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    target = tmp_path / "copy.sqlite"
+    code = "from src import memory; from engine import db; print(memory.DB); print(db.database_path())"
+    shown = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], text=True, check=True,
+                           capture_output=True, env={**os.environ, "RECALL_DB_PATH": str(target)}).stdout.split()
+    assert shown == [str(target), str(target)]
