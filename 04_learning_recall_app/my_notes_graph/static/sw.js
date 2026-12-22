@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const VERSION = 'recall-v14';
+const VERSION = 'recall-v15';
 const SHELL_CACHE = `${VERSION}-shell`;
 const VENDOR_CACHE = `${VERSION}-vendor`;
 const API_CACHE = `${VERSION}-api`;
@@ -19,10 +19,11 @@ const API_CACHE = `${VERSION}-api`;
 const SHELL = [
   '/',
   '/static/index.html',
-  '/static/workstation.css?v=14',
-  '/static/workstation.js?v=14',
-  '/static/flow.js?v=14',
-  '/static/games.js?v=14',
+  '/static/workstation.css?v=15',
+  '/static/workstation.js?v=15',
+  '/static/flow.js?v=15',
+  '/static/graph.js?v=15',
+  '/static/games.js?v=15',
   '/static/manifest.webmanifest',
   '/static/icon-192.png',
   '/static/icon-512.png'

@@ -56,6 +56,11 @@ class Host:
             self.postponed.append(body)
         if path == "/api/quiz/offline_deck":
             return {"questions": [self.card(n) for n in range(1, 7)], "next_after_id": None}
+        if path == "/api/graph/map":
+            node = {"hub": "Algebra", "answered": 0, "recent": [], "due": None, "questions": 3, "source": "a.pdf"}
+            return {"server_time": 0, "links": [{"a": "a/1", "b": "a/2", "w": 0.4}], "nodes": [
+                {**node, "id": f"a/{n}", "label": f"Concept {n}",
+                 "members": [{"folder": "Maths/Algebra", "concept_id": f"Concept {n}"}]} for n in (1, 2, 3)]}
         if path == "/source/info":
             return {"pages": 9}
         return {}
@@ -211,3 +216,43 @@ def test_android_wrapper_survives_rotation_and_supports_dialogs() -> None:
     assert "setWebChromeClient" in study  # without one, confirm() silently returns false
     assert "old.destroy()" in study
     assert "NETWORK_TYPE_ANY" in job
+
+
+def test_map_changes_with_each_answer_even_offline(phone) -> None:
+    page, host = phone
+    look = "(() => { const s = recallMap.state, n = s.byId.get('a/1'); return [recallMap.stateOf(n), n.x, n.y]; })()"
+    page.wait_for_function("recallMap.state.nodes.length === 3")
+    before = page.evaluate(look)
+    assert before[0] == "fresh"
+    host.down = True
+    page.locator("#bankcard .opt[data-index='1']").click()
+    page.locator(".flowbtn[data-flow='3']").click()
+    page.wait_for_function("recallMap.stateOf(recallMap.state.byId.get('a/1')) === 'weak'")
+    page.locator("nav button[data-p=progress]").click()
+    assert "Weak 1" in page.locator("#graphchips").inner_text()
+    assert "Concept 1" in page.locator("#topics").inner_text()
+    page.wait_for_timeout(1500)
+    after = page.evaluate(look)
+    assert abs(after[1] - before[1]) < 60 and abs(after[2] - before[2]) < 60, "dots must stay where they were"
+
+
+def test_tapping_a_dot_opens_details_and_practises_that_concept(phone) -> None:
+    page, host = phone
+    page.wait_for_function("recallMap.state.nodes.length === 3")
+    page.locator("nav button[data-p=progress]").click()
+    page.wait_for_timeout(300)
+    for size in (PORTRAIT, LANDSCAPE):
+        page.set_viewport_size(size)
+        page.wait_for_timeout(300)
+        spot = page.evaluate("""(() => { recallMap.pick(null); const s = recallMap.state, n = s.byId.get('a/2'),
+            r = document.querySelector('#gcanvas').getBoundingClientRect();
+            return [r.left + n.x * s.view.k * s.view.sx + s.view.x + r.width / 2,
+                    r.top + n.y * s.view.k * s.view.sy + s.view.y + r.height / 2]; })()""")
+        page.touchscreen.tap(*spot)
+        assert "Concept 2" in page.locator("#graphsheet").inner_text()
+    page.locator("#graphfull").click()
+    assert page.evaluate("recallBack()") is True, "Back closes the full-screen map first"
+    page.locator("#graphsheet .pri").click()
+    page.wait_for_timeout(500)
+    asked = [path for path in host.paths if path.startswith("/api/quiz/queue")][-1]
+    assert "concept_id=Concept%202" in asked and "folder=Maths%2FAlgebra" in asked

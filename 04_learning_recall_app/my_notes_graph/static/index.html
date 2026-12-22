@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <link rel="icon" href="/static/icon-192.png" sizes="192x192">
 <link rel="stylesheet" href="/static/vendor/tailwind.min.css">
-<link rel="stylesheet" href="/static/workstation.css?v=14">
+<link rel="stylesheet" href="/static/workstation.css?v=15">
 <link rel="stylesheet" href="/static/vendor/highlight.min.css">
 <!-- Local vendor assets only (CSP: self + inline; offline). KaTeX fonts resolve
      relative to /static/vendor/. Optional math rendering; app works without it. -->
@@ -20,9 +20,10 @@
 <script src="/static/vendor/katex.min.js" defer></script>
 <script src="/static/vendor/auto-render.min.js" defer></script>
 <script src="/static/vendor/highlight.min.js" defer></script>
-<script src="/static/workstation.js?v=14" defer></script>
-<script src="/static/flow.js?v=14" defer></script>
-<script src="/static/games.js?v=14" defer></script>
+<script src="/static/workstation.js?v=15" defer></script>
+<script src="/static/flow.js?v=15" defer></script>
+<script src="/static/graph.js?v=15" defer></script>
+<script src="/static/games.js?v=15" defer></script>
 </head>
 <body>
 <header>
@@ -67,14 +68,14 @@
 
 <div id="main">
   <nav aria-label="Main">
-    <button data-p="bank"><span class="navicon" aria-hidden="true">▤</span>Bank</button>
-    <button data-p="quiz" class="on"><span class="navicon" aria-hidden="true">✎</span>Quiz</button>
-    <button data-p="games"><span class="navicon" aria-hidden="true">◆</span>Games</button>
-    <button data-p="progress"><span class="navicon" aria-hidden="true">◔</span>Progress</button>
-    <button data-p="tutor" class="navextra"><span class="navicon" aria-hidden="true">?</span>Tutor</button>
-    <button data-p="studio" class="navextra"><span class="navicon" aria-hidden="true">✦</span>Studio</button>
-    <button data-p="history" class="navextra"><span class="navicon" aria-hidden="true">↺</span>History</button>
-    <button id="navmore" type="button"><span class="navicon" aria-hidden="true">⋯</span>More</button>
+    <button data-p="bank"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/></svg>Bank</button>
+    <button data-p="quiz" class="on"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.7 2.7L16 9.5"/></svg>Quiz</button>
+    <button data-p="games"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="11" rx="4"/><path d="M8 10.5v4M6 12.5h4M15.5 11.5h.01M17.5 14h.01"/></svg>Games</button>
+    <button data-p="progress"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="17" r="2.5"/><circle cx="18" cy="15" r="2.5"/><circle cx="11" cy="6" r="2.5"/><path d="m7.2 14.8 2.7-6.5M12.7 7.9l4 5M8.5 16.8l7-1.4"/></svg>Progress</button>
+    <button data-p="tutor" class="navextra"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>Tutor</button>
+    <button data-p="studio" class="navextra"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.2 6.3L21 12l-6.8 2.7L12 21l-2.2-6.3L3 12l6.8-2.7z"/></svg>Studio</button>
+    <button data-p="history" class="navextra"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>History</button>
+    <button id="navmore" type="button"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>More</button>
   </nav>
 
   <!-- Quiz / Exam pane -->
@@ -167,17 +168,25 @@
   <section id="p-progress" class="pane" aria-label="Progress and mastery">
     <div class="grid2">
       <div class="panel">
-        <div class="raillabel">Concept graph</div>
         <div class="graphwrap" id="graphwrap">
-          <canvas id="gcanvas"></canvas>
-          <div class="graphhint" id="graphhint">Click a node to scope quizzes to that concept.</div>
+          <div class="mapbar">
+            <input id="graphsearch" type="search" placeholder="Find a concept…" aria-label="Find a concept on the map">
+            <button id="graphfit" class="ghost" type="button" aria-label="Show the whole map">◎</button>
+            <button id="graphfull" class="ghost" type="button" aria-label="Open map full screen">⤢</button>
+          </div>
+          <div id="graphchips" class="mapchips" role="group" aria-label="Filter the map; also its colour key"></div>
+          <div class="mapcanvas">
+            <canvas id="gcanvas" role="img" aria-label="Map of concepts linked by shared ideas. The mastery list below holds the same results as text."></canvas>
+            <div id="graphsheet" class="mapsheet" hidden></div>
+          </div>
+          <div class="graphhint" id="graphhint">Tap a dot. Ring = share right lately. White spot = due.</div>
         </div>
       </div>
       <div class="panel progress-panel">
-        <div class="raillabel">Coverage &amp; mastery by folder</div>
+        <div class="raillabel">Progress by subject</div>
         <div id="coverage"></div>
         <hr>
-        <div class="raillabel">Mastery by concept</div>
+        <div class="raillabel">Concepts you have tried</div>
         <div id="topics"></div>
         <div id="intelligence" class="intel"></div>
       </div>

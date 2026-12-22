@@ -1,7 +1,7 @@
 'use strict';
 /* Recall study workstation — self-contained app logic.
  * Contract (backend may 404 on new endpoints; degrade with clear error/empty states):
- *  GET  /api/state, /api/sources, /api/coverage, /api/history, /api/graph,
+ *  GET  /api/state, /api/sources, /api/history,
  *       /api/intelligence {days,strengths,weaknesses,recommended,errors},
  *       /api/learning/history {sessions:[...]} (optional),
  *       /source?path=urlencoded#page=N (PDF iframe drawer)
@@ -80,7 +80,7 @@ function showTab(name) {
   if (more) more.classList.toggle('on', !!document.querySelector('nav .navextra.on'));
   try { localStorage.setItem('recall.tab', name); } catch (_) { /* private mode */ }
   $$('section.pane').forEach(s => s.classList.toggle('on', s.id === 'p-' + name));
-  if (name === 'progress') { if (GRAPH.alpha <= .03) { GRAPH.alpha = .04; startLoop(); } drawGraph(); }
+  if (name === 'progress' && window.recallMap) window.recallMap.open();
   if (name === 'history') loadHistory();
 }
 $$('nav button[data-p]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.p)));
@@ -95,6 +95,7 @@ function restoreTab() {
 }
 /* Android back button: close the top layer. Returns false when nothing was open. */
 function recallBack() {
+  if (window.recallMap && window.recallMap.expand(false)) return true;
   if ($('#pdfdrawer').classList.contains('open')) { closePdfDrawer(); return true; }
   if ($('#syncmodal').classList.contains('show')) { bank.closeSync(); return true; }
   for (const layer of ['folders-open', 'sources-open', 'nav-more']) {
@@ -188,16 +189,6 @@ function scopeSources() {
   if (v && v !== 'Daily Adaptive Mix') return [v];
   return $('#sourcefolder').value ? ['folder:' + $('#sourcefolder').value] : [];
 }
-function setTargetedScope(topic) {
-  const sel = $('#quizscope');
-  let found = [...sel.options].find(o => o.value === 'topic:' + topic);
-  if (!found) {
-    found = document.createElement('option');
-    found.value = 'topic:' + topic; found.textContent = 'Concept · ' + topic;
-    sel.insertBefore(found, sel.options[1] || null);
-  }
-  sel.value = found.value;
-}
 
 /* ---------- Uploads ---------- */
 async function uploadFiles(list) {
@@ -223,7 +214,6 @@ async function refreshState() {
     const pill = $('#activitypill');
     pill.style.display = 'inline-flex';
     pill.textContent = `${num(study.inactive_days)} inactive day(s) · cap ${num(study.daily_cap, 15)}/day`;
-    renderTopics(j.stats || []);
     const due = j.due || [];
     const dp = $('#duepill');
     if (due.length) {
@@ -233,32 +223,8 @@ async function refreshState() {
     } else dp.style.display = 'none';
     return j;
   } catch (e) {
-    $('#topics').replaceChildren();
-    $('#topics').appendChild(emptyState('State unavailable', errText(e), refreshState));
+    console.warn('State unavailable', e);
   }
-}
-function renderTopics(stats) {
-  const el = $('#topics'); el.replaceChildren();
-  if (!stats.length) {
-    const p = document.createElement('p');
-    p.style.cssText = 'color:var(--dim);font-size:13px';
-    p.textContent = 'Take a few quizzes and your mastery map appears here.';
-    el.appendChild(p); return;
-  }
-  stats.forEach(s => {
-    const row = document.createElement('div'); row.className = 'trow';
-    const name = document.createElement('span'); name.className = 'name'; name.title = s.topic; name.textContent = s.topic;
-    const bar = document.createElement('div'); bar.className = 'bar';
-    const fill = document.createElement('i');
-    const full = num(s.total) > 0 && num(s.pct) >= 80;
-    if (full) fill.classList.add('full');
-    fill.style.width = (num(s.total) ? num(s.pct) : 0) + '%';
-    bar.appendChild(fill);
-    const pct = document.createElement('span'); pct.className = 'pct';
-    pct.textContent = num(s.total) ? num(s.pct) + '%' : '—';
-    row.append(name, bar, pct);
-    el.appendChild(row);
-  });
 }
 async function refreshIntelligence() {
   const el = $('#intelligence'); el.replaceChildren();
@@ -308,87 +274,6 @@ function fmtIntel(item) {
 }
 
 /* ---------- Coverage ---------- */
-/* New contract: indexed == processed (status coverage); searchable is separate.
- * Empty/unreadable PDFs are reported as counts and never labeled searchable. */
-async function refreshCoverage() {
-  const el = $('#coverage'); el.replaceChildren();
-  try {
-    const j = await api('/api/coverage', undefined, 'GET');
-    const folders = (j && j.folders) || [];
-    const totalPdfs = num(j && (j.pdfs || j.total_pdfs));
-    if (totalPdfs) {
-      const sum = document.createElement('p');
-      sum.className = 'coverage-summary';
-      sum.textContent = `${totalPdfs} PDFs · ${num(j.processed_pct)}% processed (indexed) · ` +
-        `${num(j.searchable_pct)}% searchable · ${num(j.empty)} empty · ${num(j.unreadable)} unreadable` +
-        (folders.some(f => f.subsection) ? ' · subsection rows are included in their parent total' : '');
-      el.appendChild(sum);
-    }
-    if (!folders.length) { el.appendChild(emptyState('No exported PDF folders found.')); return; }
-    folders.forEach(f => {
-      const item = document.createElement('div'); item.className = 'coverage-item';
-      const pdfs = num(f.pdfs);
-      const processed = num(f.indexed_processed, num(f.indexed));
-      const searchable = num(f.searchable);
-      const emptyCount = num(f.empty);
-      const unreadable = num(f.unreadable);
-      const concepts = num(f.concepts), mastered = num(f.mastered);
-
-      const head = document.createElement('div'); head.className = 'coverage-head';
-      const strong = document.createElement('strong');
-      strong.textContent = f.folder + (f.subsection ? ' · sub' : '');
-      if (f.subsection) {
-        item.title = `${f.folder} is a subsection of ${f.parent || String(f.folder_path || '').split('/')[0]}; its PDFs are included in the parent total.`;
-      }
-      const meta = document.createElement('span');
-      meta.textContent = `${num(f.extracted)}/${pdfs} extracted · ${processed} processed · ${mastered}/${concepts} mastered`;
-      head.append(strong, meta);
-
-      const meters = document.createElement('div'); meters.className = 'coverage-meters';
-      const meter = (cls, value, label) => {
-        const m = document.createElement('div'); m.className = 'meter ' + cls;
-        m.title = `${label}: ${value}%`;
-        const i = document.createElement('i'); i.style.width = value + '%'; m.appendChild(i);
-        return m;
-      };
-      const ex = pdfs ? Math.round(100 * num(f.extracted) / pdfs) : 0;
-      const px = num(f.indexed_pct, pdfs ? Math.round(100 * processed / pdfs) : 0);
-      const ms = concepts ? num(f.mastery_pct) : 0;
-      meters.append(meter('', ex, 'extracted'), meter('indexed', px, 'processed (indexed)'),
-        meter('mastered', ms, 'mastered'));
-
-      /* Searchable: has actual extractable text — separate from empty/unreadable. */
-      const searchablePct = num(f.searchable_pct, pdfs ? Math.round(100 * searchable / pdfs) : 0);
-      const row = document.createElement('div'); row.className = 'coverage-searchable';
-      const label = document.createElement('span');
-      label.textContent = `Searchable ${searchable}/${pdfs} · ${searchablePct}%`;
-      const bar = document.createElement('div'); bar.className = 'meter searchable';
-      bar.title = `searchable: ${searchablePct}%`;
-      const fill = document.createElement('i'); fill.style.width = searchablePct + '%';
-      bar.appendChild(fill);
-      const counts = document.createElement('span'); counts.className = 'coverage-counts';
-      counts.textContent = `empty ${emptyCount} · unreadable ${unreadable}`;
-      row.append(label, bar, counts);
-
-      item.append(head, meters, row);
-      el.appendChild(item);
-    });
-    const legend = document.createElement('div'); legend.className = 'coverage-legend';
-    ['Extracted', 'Processed (indexed)', 'Mastered'].forEach(t => {
-      const s = document.createElement('span'); s.textContent = t; legend.appendChild(s);
-    });
-    el.appendChild(legend);
-    if (j && j.explanation) {
-      const note = document.createElement('p');
-      note.className = 'coverage-note';
-      note.textContent = String(j.explanation);
-      el.appendChild(note);
-    }
-  } catch (e) {
-    el.appendChild(emptyState('Coverage unavailable', errText(e), refreshCoverage));
-  }
-}
-
 /* ---------- Studio ---------- */
 let studioAction = 'chat';
 function studio(action) {
@@ -723,6 +608,7 @@ async function finishExam(auto) {
   stopTimer();
   try {
     const j = await api('/api/exam/finish', { exam_id: exam.id });
+    window.dispatchEvent(new CustomEvent('recall:answered'));
     renderResults(j);
   } catch (e) {
     exam.finished = false;
@@ -915,263 +801,6 @@ function hItem(mark, text, topic, cls, record) {
   return item;
 }
 
-/* ---------- Knowledge graph (self-contained force engine) ---------- */
-const GRAPH = {
-  nodes: [], edges: [], pos: new Map(), vel: new Map(),
-  transform: { k: 1, x: 0, y: 0 },
-  alpha: 0, raf: null, hover: null,
-  // Configurable label/collision boxes (no perfect-overlap guarantee).
-  box: { padX: 8, padY: 4, lineHeight: 13, maxChars: 16, extra: 10 }
-};
-
-async function loadGraph() {
-  try {
-    const j = await api('/api/graph', undefined, 'GET');
-    GRAPH.nodes = (j.nodes || []).map(n => ({ topic: String(n.topic), pct: num(n.pct), total: num(n.total), concept_count: num(n.concept_count, 1) }));
-    const known = new Set(GRAPH.nodes.map(n => n.topic));
-    GRAPH.edges = (j.edges || []).filter(e => known.has(e.from) && known.has(e.to));
-    initGraph();
-    return true;
-  } catch (e) {
-    const hint = $('#graphhint');
-    if (hint) hint.textContent = 'Graph unavailable: ' + errText(e);
-    return false;
-  }
-}
-function initGraph() {
-  const n = GRAPH.nodes.length;
-  GRAPH.pos = new Map(); GRAPH.vel = new Map();
-  const cx = 0, cy = 0, R = Math.max(80, n * 12);
-  GRAPH.nodes.forEach((node, i) => {
-    const a = i / Math.max(1, n) * 2 * Math.PI;
-    GRAPH.pos.set(node.topic, { x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) });
-    GRAPH.vel.set(node.topic, { x: 0, y: 0 });
-  });
-  GRAPH.alpha = 1;
-  startLoop();
-}
-function nodeRadius(node) { return 8 + Math.min(22, Math.sqrt(node.concept_count || 1) * 3); }
-function labelLines(node) {
-  const words = node.topic.split(/\s+/);
-  const lines = []; let line = '';
-  for (const w of words) {
-    if ((line + w).trim().length > GRAPH.box.maxChars) { if (line) lines.push(line.trim()); line = w + ' '; }
-    else line += w + ' ';
-  }
-  if (line.trim()) lines.push(line.trim());
-  return lines.slice(0, 3);
-}
-function nodeBox(node) {
-  const p = GRAPH.pos.get(node.topic); if (!p) return null;
-  const r = nodeRadius(node);
-  const lines = labelLines(node);
-  const widest = Math.max(...lines.map(l => l.length), 1);
-  const w = Math.max(r * 2, widest * 6.6 + GRAPH.box.padX * 2);
-  const labelH = lines.length * GRAPH.box.lineHeight + GRAPH.box.padY * 2;
-  const top = p.y - r - GRAPH.box.padY;
-  const bottom = p.y + r + 2 + labelH;
-  return { x1: p.x - w / 2, x2: p.x + w / 2, y1: top, y2: bottom };
-}
-function stepGraph() {
-  const nodes = GRAPH.nodes, pos = GRAPH.pos, vel = GRAPH.vel;
-  const a = GRAPH.alpha;
-  // Repulsion
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const A = nodes[i], B = nodes[j];
-      const pa = pos.get(A.topic), pb = pos.get(B.topic);
-      let dx = pa.x - pb.x, dy = pa.y - pb.y;
-      let d2 = dx * dx + dy * dy;
-      if (d2 < 1) { d2 = 1; dx = Math.random() - 0.5; dy = Math.random() - 0.5; }
-      const d = Math.sqrt(d2);
-      const minD = nodeRadius(A) + nodeRadius(B) + 46;
-      const rep = (d < minD ? (minD - d) * 0.09 : 900 / d2) * a;
-      const ux = dx / d, uy = dy / d;
-      vel.get(A.topic).x += ux * rep; vel.get(A.topic).y += uy * rep;
-      vel.get(B.topic).x -= ux * rep; vel.get(B.topic).y -= uy * rep;
-    }
-  }
-  // Springs
-  GRAPH.edges.forEach(e => {
-    const pa = pos.get(e.from), pb = pos.get(e.to);
-    if (!pa || !pb) return;
-    const rest = 96;
-    const dx = pb.x - pa.x, dy = pb.y - pa.y;
-    const d = Math.max(1, Math.hypot(dx, dy));
-    const f = (d - rest) * 0.02 * a;
-    const ux = dx / d, uy = dy / d;
-    vel.get(e.from).x += ux * f; vel.get(e.from).y += uy * f;
-    vel.get(e.to).x -= ux * f; vel.get(e.to).y -= uy * f;
-  });
-  // Centering + integrate
-  nodes.forEach(nd => {
-    const p = pos.get(nd.topic), v = vel.get(nd.topic);
-    v.x += -p.x * 0.006 * a; v.y += -p.y * 0.006 * a;
-    v.x *= 0.86; v.y *= 0.86;
-    p.x += v.x; p.y += v.y;
-  });
-  // Collision pass on bounding boxes (best-effort overlap reduction)
-  for (let pass = 0; pass < 2; pass++) {
-    for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
-        const ba = nodeBox(nodes[i]), bb = nodeBox(nodes[j]);
-        if (!ba || !bb) continue;
-        const ox = Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1);
-        const oy = Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1);
-        if (ox > 0 && oy > 0) {
-          const pa = pos.get(nodes[i].topic), pb = pos.get(nodes[j].topic);
-          if (ox < oy) {
-            const push = (ox / 2 + 0.5) * 0.6 * a;
-            const dir = pa.x < pb.x ? -1 : 1;
-            pa.x += push * dir; pb.x -= push * dir;
-          } else {
-            const push = (oy / 2 + 0.5) * 0.6 * a;
-            const dir = pa.y < pb.y ? -1 : 1;
-            pa.y += push * dir; pb.y -= push * dir;
-          }
-        }
-      }
-    }
-  }
-  GRAPH.alpha = Math.max(0.03, GRAPH.alpha * 0.98);
-}
-function startLoop() {
-  if (GRAPH.raf) return;
-  const tick = () => {
-    GRAPH.raf = null;
-    if (GRAPH.alpha > 0.03) { stepGraph(); drawGraph(); GRAPH.raf = requestAnimationFrame(tick); }
-    else {
-      // Final alpha-independent rectangular separation: cooling must not freeze
-      // overlapping labels in place. Positions remain pannable/zoomable.
-      for (let pass = 0; pass < 100; pass++) {
-        let overlap = false;
-        for (let i = 0; i < GRAPH.nodes.length; i++) for (let j = i + 1; j < GRAPH.nodes.length; j++) {
-          const a = nodeBox(GRAPH.nodes[i]), b = nodeBox(GRAPH.nodes[j]);
-          if (!a || !b) continue;
-          const ox = Math.min(a.x2,b.x2) - Math.max(a.x1,b.x1);
-          const oy = Math.min(a.y2,b.y2) - Math.max(a.y1,b.y1);
-          if (ox <= 0 || oy <= 0) continue;
-          overlap = true;
-          const p = GRAPH.pos.get(GRAPH.nodes[i].topic), q = GRAPH.pos.get(GRAPH.nodes[j].topic);
-          if (ox < oy) { const shift = (ox + 3) / 2, sign = p.x <= q.x ? -1 : 1; p.x += sign*shift; q.x -= sign*shift; }
-          else { const shift = (oy + 3) / 2, sign = p.y <= q.y ? -1 : 1; p.y += sign*shift; q.y -= sign*shift; }
-        }
-        if (!overlap) break;
-      }
-      const boxes = GRAPH.nodes.map(nodeBox).filter(Boolean), canvas = $('#gcanvas');
-      if (boxes.length && canvas.clientWidth) {
-        const x1 = Math.min(...boxes.map(b=>b.x1)), x2 = Math.max(...boxes.map(b=>b.x2));
-        const y1 = Math.min(...boxes.map(b=>b.y1)), y2 = Math.max(...boxes.map(b=>b.y2));
-        const scale = Math.min(1, (canvas.clientWidth-35)/(x2-x1+1), (canvas.clientHeight-35)/(y2-y1+1));
-        GRAPH.transform = {k:Math.max(.2,scale),x:-(x1+x2)/2*scale,y:-(y1+y2)/2*scale};
-      }
-      drawGraph();
-    }
-  };
-  GRAPH.raf = requestAnimationFrame(tick);
-}
-function drawGraph() {
-  const cv = $('#gcanvas'); if (!cv || !cv.clientWidth) return;
-  const ctx = cv.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  if (cv.width !== Math.round(cv.clientWidth * dpr) || cv.height !== Math.round(cv.clientHeight * dpr)) {
-    cv.width = Math.round(cv.clientWidth * dpr);
-    cv.height = Math.round(cv.clientHeight * dpr);
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const W = cv.clientWidth, H = cv.clientHeight;
-  ctx.clearRect(0, 0, W, H);
-  const { k, x, y } = GRAPH.transform;
-  const sx = wx => wx * k + x + W / 2;
-  const sy = wy => wy * k + y + H / 2;
-
-  ctx.strokeStyle = '#435573'; ctx.lineWidth = 1;
-  GRAPH.edges.forEach(e => {
-    const pa = GRAPH.pos.get(e.from), pb = GRAPH.pos.get(e.to);
-    if (!pa || !pb) return;
-    ctx.beginPath(); ctx.moveTo(sx(pa.x), sy(pa.y)); ctx.lineTo(sx(pb.x), sy(pb.y)); ctx.stroke();
-  });
-  ctx.textAlign = 'center';
-  GRAPH.nodes.forEach(nd => {
-    const p = GRAPH.pos.get(nd.topic); if (!p) return;
-    const r = nodeRadius(nd) * Math.min(k, 1.6);
-    const X = sx(p.x), Y = sy(p.y);
-    ctx.beginPath(); ctx.arc(X, Y, r, 0, Math.PI * 2);
-    ctx.fillStyle = nd.total === 0 ? '#61728f' : nd.pct >= 80 ? '#56c998' : nd.pct >= 50 ? '#edbc60' : '#f57f93';
-    ctx.fill();
-    ctx.strokeStyle = GRAPH.hover === nd.topic ? '#a9cbff' : '#7185a2';
-    ctx.lineWidth = GRAPH.hover === nd.topic ? 2 : 1;
-    ctx.stroke();
-    ctx.fillStyle = '#e7eefb';
-    const labelScale = Math.min(k,1.6);
-    ctx.font = (11*labelScale) + 'px Inter, system-ui, sans-serif';
-    labelLines(nd).forEach((line, li) => {
-      ctx.fillText(line, X, Y + r + 13*labelScale + li * GRAPH.box.lineHeight*labelScale);
-    });
-  });
-}
-function graphHit(ev) {
-  const cv = $('#gcanvas'); if (!cv) return null;
-  const rect = cv.getBoundingClientRect();
-  const { k, x, y } = GRAPH.transform;
-  const mx = ev.clientX - rect.left - rect.width / 2;
-  const my = ev.clientY - rect.top - rect.height / 2;
-  const wx = (mx - x) / k, wy = (my - y) / k;
-  for (let i = GRAPH.nodes.length - 1; i >= 0; i--) {
-    const nd = GRAPH.nodes[i];
-    const b = nodeBox(nd);
-    if (b && wx >= b.x1 && wx <= b.x2 && wy >= b.y1 && wy <= b.y2) return nd;
-  }
-  return null;
-}
-function bindGraph() {
-  const cv = $('#gcanvas'); if (!cv) return;
-  let dragging = false, moved = 0, last = null;
-  cv.addEventListener('pointerdown', ev => {
-    dragging = true; moved = 0; last = { x: ev.clientX, y: ev.clientY };
-    cv.setPointerCapture(ev.pointerId);
-  });
-  cv.addEventListener('pointermove', ev => {
-    if (dragging && last) {
-      const dx = ev.clientX - last.x, dy = ev.clientY - last.y;
-      moved += Math.abs(dx) + Math.abs(dy);
-      GRAPH.transform.x += dx; GRAPH.transform.y += dy;
-      last = { x: ev.clientX, y: ev.clientY };
-      drawGraph();
-    } else {
-      const hit = graphHit(ev);
-      const h = hit ? hit.topic : null;
-      if (h !== GRAPH.hover) { GRAPH.hover = h; cv.style.cursor = h ? 'pointer' : 'grab'; drawGraph(); }
-    }
-  });
-  cv.addEventListener('pointerup', ev => {
-    dragging = false; last = null;
-    if (moved < 5) {
-      const hit = graphHit(ev);
-      if (hit) launchScope(hit.topic);
-    }
-  });
-  cv.addEventListener('pointerleave', () => { if (GRAPH.hover) { GRAPH.hover = null; drawGraph(); } });
-  cv.addEventListener('wheel', ev => {
-    ev.preventDefault();
-    const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
-    const nk = Math.min(4, Math.max(0.3, GRAPH.transform.k * factor));
-    const ratio = nk / GRAPH.transform.k;
-    GRAPH.transform.x *= ratio; GRAPH.transform.y *= ratio;
-    GRAPH.transform.k = nk;
-    drawGraph();
-  }, { passive: false });
-  // Re-fit after rotation: one cooled step runs the loop's final layout pass.
-  window.addEventListener('resize', () => {
-    if (GRAPH.nodes.length && cv.clientWidth) { GRAPH.alpha = .03; startLoop(); }
-  });
-}
-function launchScope(topic) {
-  setTargetedScope(topic);
-  showTab('quiz');
-  toast('Scope set to ' + topic);
-}
-
 /* ---------- PDF drawer (split screen, no arbitrary HTML) ----------
  * The backend resolves only NOTES_DIR-rooted or basename-only sources, so
  * folder-qualified names are probed with cheap Range GETs (no full download). */
@@ -1289,8 +918,8 @@ async function boot() {
   $('#studioq').addEventListener('keydown', e => { if (e.key === 'Enter') runStudio(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closePdfDrawer(); });
 
-  $('#quizcard').replaceChildren(emptyState('Ready when you are',
-    'Choose what to practise, then start. Use Sources to limit it to certain notes.'));
+  const today = document.createElement('div'); today.id = 'today';
+  $('#quizcard').replaceChildren(today);
 
   document.body.classList.toggle('in-app', IN_APP);
   $('#pdfprev').addEventListener('click', () => turnPage(-1));
@@ -1301,9 +930,8 @@ async function boot() {
   $('#main').addEventListener('click', () => document.body.classList.remove('sources-open'));
   restoreTab();
 
-  bindGraph();
   await Promise.allSettled([
-    refreshState(), refreshSources(), refreshCoverage(), loadGraph(), refreshIntelligence()
+    refreshState(), refreshSources(), refreshIntelligence()
   ]);
   const chunks = state.sources.reduce((n, s) => n + num(s.chunks), 0);
   setStat(`${chunks} chunks ready across ${state.sources.length} source(s).`);

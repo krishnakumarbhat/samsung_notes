@@ -109,8 +109,11 @@ const bank = (() => {
   /* Display-only: hide generated UUID suffixes; requests keep the exact id. */
   function displayConcept(conceptId) {
     const exact = String(conceptId || '');
-    const clean = exact.replace(/__[0-9a-f]{8}-[0-9a-f-]{20,}$/i, '').trim();
-    return clean || exact;
+    // Same rules as engine/graph.py: hide file ids, timestamps and underscores.
+    const clean = exact.replace(/__[0-9a-f]{8}-[0-9a-f-]{20,}$/i, '').replace(/_\d{9}_\d{4}$/, '')
+      .replace(/\d{2}_\d{2}_\d{4}_\d+_[AP]M$/, '').replace(/-\d{10}$|_?compressed$/, '')
+      .replace(/[_\s]+/g, ' ').trim();
+    return clean ? clean[0].toUpperCase() + clean.slice(1) : 'Untitled note';
   }
   function matchesScope(item) {
     const scope = B.scope;
@@ -603,6 +606,15 @@ const bank = (() => {
     await loadQueue();
   }
 
+  /* Open the Bank on one concept (used by the knowledge map). */
+  function practise(scope) {
+    B.scope = { kind: 'concept', folder: scope.folder, concept: scope.concept, label: scope.label };
+    saveScope();
+    renderScopeLine();
+    B.queue = []; B.pos = 0;
+    document.querySelector('nav button[data-p="bank"]').click();
+  }
+
   /* Phones show the folder browser as a sheet opened from the toolbar. */
   function toggleFolders(open) {
     document.body.classList.toggle('folders-open', open);
@@ -1028,6 +1040,9 @@ const bank = (() => {
       return;
     }
     await localComplete(item.id);
+    window.dispatchEvent(new CustomEvent('recall:answered', {
+      detail: { concept: item.concept_id, folder: item.topic_folder, correct }
+    }));
     const selector = root.querySelector('.flowwrap');
     const note = document.createElement('div');
     note.className = 'srsnote';
@@ -1115,11 +1130,11 @@ const bank = (() => {
     const at = Math.min(B.queue.length, B.pos + 1 + gap);
     B.queue.splice(at, 0, question);
     if (question.remediation === 'prerequisite') {
-      toast(`Missed twice: stepping back to “${question.concept_id}” first`);
+      toast(`Missed twice: stepping back to “${displayConcept(question.concept_id)}” first`);
     } else if (question.remediation === 'intuition') {
-      toast(`“${item.concept_id}” keeps slipping: a simpler card is next`);
+      toast(`“${displayConcept(item.concept_id)}” keeps slipping: a simpler card is next`);
     } else {
-      toast(`Weak concept “${question.concept_id}” returns in ${gap} questions`);
+      toast(`Weak concept “${displayConcept(question.concept_id)}” returns in ${gap} questions`);
     }
   }
 
@@ -1748,6 +1763,6 @@ const bank = (() => {
   return {
     activate, toggleTravel, openSync, closeSync, generate, syncMobile,
     downloadDeck, uploadProgress, saveBankOffline, cacheReserve, loadQueue, refreshStats, flushReviews,
-    autoSync, backgroundSync, toggleFolders, updateSyncStatus, deviceId, loadCatalog, refreshCatalog, clearScope, selectScope
+    autoSync, backgroundSync, toggleFolders, updateSyncStatus, deviceId, loadCatalog, refreshCatalog, clearScope, selectScope, practise
   };
 })();
