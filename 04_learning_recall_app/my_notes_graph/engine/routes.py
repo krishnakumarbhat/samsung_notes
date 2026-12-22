@@ -58,6 +58,8 @@ class GenerateRequest(BaseModel):
 
     count: int = Field(default=25, ge=1, le=500)
     per_batch: int = Field(default=5, ge=4, le=6)
+    folder: str = Field(default="", max_length=1024)
+    concept_id: str = Field(default="", max_length=1024)
 
 
 class WeaknessRequest(BaseModel):
@@ -93,7 +95,11 @@ def quiz_queue(limit: int = Query(default=25, ge=1, le=200),
                session_id: str = "default",
                shuffle: bool = True,
                recycle: bool = True,
-               seed: int | None = Query(default=None, ge=0, le=2**32 - 1)) -> dict:
+               seed: int | None = Query(default=None, ge=0, le=2**32 - 1),
+               folder: str = Query(default="", max_length=1024),
+               concept_id: str = Query(default="", max_length=1024),
+               grounded_only: bool = False,
+               device_id: str | None = Query(default=None, max_length=120)) -> dict:
     """Interleaved queue for the current session and context mode.
 
     The order is an Elo-matched seeded sample by default; ``shuffle=0`` returns
@@ -103,7 +109,26 @@ def quiz_queue(limit: int = Query(default=25, ge=1, le=200),
     if shuffle and chosen is None:
         chosen = flow_scheduler.daily_seed(session_id)
     return flow_scheduler.build_queue(limit=limit, mode=mode, session_id=session_id,
-                                      seed=chosen if shuffle else None, recycle=recycle)
+                                      seed=chosen if shuffle else None, recycle=recycle,
+                                      folder=folder.rstrip("/"), concept_id=concept_id,
+                                      grounded_only=grounded_only, device_id=device_id)
+
+
+@router.get("/api/quiz/catalog")
+def quiz_catalog() -> dict:
+    """Return the offline bank's folder and concept counts."""
+    return flow_scheduler.catalog()
+
+
+@router.get("/api/quiz/offline_deck")
+def quiz_offline_deck(after_id: int = Query(default=0, ge=0, le=2**63 - 1),
+                      limit: int = Query(default=100, ge=1, le=200),
+                      device_id: str | None = Query(default=None, max_length=120)) -> dict:
+    """Download a single page for the local browser's offline Bank."""
+    try:
+        return sync_bridge.offline_deck(after_id=after_id, limit=limit, device_id=device_id)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
 
 
 @router.get("/api/elo")
@@ -196,12 +221,13 @@ def weakness(body: WeaknessRequest) -> dict:
         raise HTTPException(404, str(error)) from None
 
 
-def _generate_in_background(count: int, per_batch: int) -> None:
+def _generate_in_background(body: GenerateRequest) -> None:
     """Add ``count`` questions to the existing pool, releasing the lock always."""
     try:
         job = quiz_factory.QuizFactory()
         # The CLI target is a pool size; the modal button is additive.
-        report = job.run(job.bank_size() + count, per_batch=per_batch, verbose=False)
+        report = job.run(job.bank_size() + body.count, per_batch=body.per_batch, verbose=False,
+                         folder=body.folder.rstrip("/"), concept_id=body.concept_id)
         with _GENERATION_LOCK:
             _GENERATION["last"] = report.to_dict()
     except Exception as error:  # keep the server alive; the modal shows the message
@@ -220,7 +246,7 @@ def generate(body: GenerateRequest, background: BackgroundTasks) -> dict:
             raise HTTPException(409, "a generation job is already running")
         _GENERATION["running"] = True
         _GENERATION["last"] = None
-    background.add_task(_generate_in_background, body.count, body.per_batch)
+    background.add_task(_generate_in_background, body)
     return {"status": "started", "target": body.count}
 
 

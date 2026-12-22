@@ -31,6 +31,7 @@ def _question_payload(row) -> dict:
         "topic_folder": row["topic_folder"],
         "source_pdf": row["source_pdf"],
         "page_num": int(row["page_num"]),
+        "evidence_quote": row["evidence_quote"] if "evidence_quote" in row.keys() else None,
         "cognitive_type": row["cognitive_type"],
         "requires_scratchpad": int(row["requires_scratchpad"]),
         "difficulty_tier": int(row["difficulty_tier"]),
@@ -43,6 +44,130 @@ def _question_payload(row) -> dict:
 
 def _deck_bytes(payload: dict) -> int:
     return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _offline_snapshot(after_id: int, limit: int, moment: float, path: str | None) -> dict:
+    """Return a read-only page for offline practice, independent of live leases."""
+    connection = db.open_database(path)
+    try:
+        rows = connection.execute(
+            """SELECT q.*, e.evidence_quote FROM quiz_bank q
+               LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+               WHERE q.id>? AND (q.status IN ('STAGED','SYNCED_TO_MOBILE')
+                                 OR (q.status='POSTPONED' AND q.postponed_until<=?))
+                 AND (q.postponed_until IS NULL OR q.postponed_until<=?)
+               ORDER BY q.id LIMIT ?""", (after_id, moment, moment, limit + 1),
+        ).fetchall()
+        questions = [_question_payload(row) for row in rows[:limit]]
+        while questions and _deck_bytes({"questions": questions}) >= MAX_BATCH_BYTES - 128:
+            questions.pop()
+        if rows and not questions:
+            raise ValueError("An individual Bank card exceeds the offline storage limit")
+        next_id = questions[-1]["id"] if len(rows) > len(questions) else None
+        return {"questions": questions, "next_after_id": next_id}
+    finally:
+        connection.close()
+
+
+def offline_deck(*, after_id: int = 0, limit: int = 100, path: str | None = None,
+                device_id: str | None = None, now: float | None = None) -> dict:
+    """Page through the whole currently eligible bank without marking reviews or cards.
+
+    If ``device_id`` is provided, atomically reserve up to ``limit`` questions
+    for that device under a bounded lease so concurrent devices receive disjoint
+    sets.  The lease is returned as ``lease_until`` (epoch seconds) and attached
+    to each question.  A device may hold at most ``DEVICE_OFFLINE_CAP`` leases in
+    total across pages; at the cap its existing leases are reused (idempotent
+    refresh) rather than allocating new ones.  Pagination via ``after_id`` always
+    advances past examined rows, including rows leased to other devices, so a
+    device cannot stall or reserve the whole pool by paging.
+    """
+    moment = time.time() if now is None else float(now)
+    limit = max(1, min(int(limit), 200))
+    if not device_id:
+        return _offline_snapshot(after_id, limit, moment, path)
+    cap = flow_scheduler.DEVICE_OFFLINE_CAP
+    limit = min(limit, cap)
+    connection = db.open_database(path)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        flow_scheduler._clean_expired_reservations(connection, moment)
+        # Drop stale leases for questions no longer eligible (answered or
+        # postponed into the future) so reservations never strand the pool.
+        connection.execute(
+            """DELETE FROM device_reservations
+               WHERE lease_until>?
+                 AND quiz_id NOT IN (
+                     SELECT id FROM quiz_bank
+                     WHERE status IN ('STAGED','SYNCED_TO_MOBILE')
+                       AND (postponed_until IS NULL OR postponed_until<=?)
+                 )""",
+            (moment, moment),
+        )
+        # This device's live leases and the global cap (inside the same lock).
+        own_leased = {int(r["quiz_id"]): float(r["lease_until"]) for r in connection.execute(
+            "SELECT quiz_id, lease_until FROM device_reservations WHERE device_id=? AND lease_until>?",
+            (device_id, moment)).fetchall()}
+        new_allowance = max(0, cap - len(own_leased))
+        # Rows leased to other devices (live) are skipped but the cursor still
+        # advances past them so pagination never stalls.
+        taken_others = {int(r["quiz_id"]) for r in connection.execute(
+            "SELECT quiz_id FROM device_reservations WHERE lease_until>? AND device_id!=?",
+            (moment, device_id)).fetchall()}
+        # Over-fetch so skipped leased-to-others rows don't shrink the page.
+        fetch_limit = limit + 250
+        rows = connection.execute("""
+            SELECT q.*, e.evidence_quote FROM quiz_bank q LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+            WHERE q.id>? AND (q.status IN ('STAGED','SYNCED_TO_MOBILE')
+                              OR (q.status='POSTPONED' AND q.postponed_until<=?))
+              AND (q.postponed_until IS NULL OR q.postponed_until<=?)
+            ORDER BY q.id LIMIT ?
+        """, (after_id, moment, moment, fetch_limit)).fetchall()
+        # Stale-lease sweep for rows outside this window already done above via
+        # the NOT-IN eligible delete; no further cleanup needed here.
+        filtered = [row for row in rows if int(row["id"]) not in taken_others]
+        # Reuse this device's own leases first (idempotent refresh at cap), then
+        # allocate new unleased rows only within the remaining allowance.
+        own_in_window = [row for row in filtered if int(row["id"]) in own_leased]
+        new_in_window = [row for row in filtered if int(row["id"]) not in own_leased]
+        chosen = own_in_window[:limit]
+        remaining = limit - len(chosen)
+        if remaining > 0 and new_allowance > 0:
+            chosen += new_in_window[:min(remaining, new_allowance)]
+        questions = [_question_payload(row) for row in chosen]
+        while questions and _deck_bytes({"questions": questions}) >= MAX_BATCH_BYTES - 128:
+            questions.pop()
+        if chosen and not questions:
+            raise ValueError("An individual Bank card exceeds the offline storage limit")
+        new_ids = [int(q["id"]) for q in questions if int(q["id"]) not in own_leased]
+        if new_ids:
+            expiry = moment + float(flow_scheduler.DEVICE_LEASE_SECONDS)
+            for qid in new_ids:
+                connection.execute(
+                    """INSERT INTO device_reservations(quiz_id, device_id, mode, scope_key, reserved_at, lease_until)
+                       VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(quiz_id) DO UPDATE SET
+                         device_id=excluded.device_id, mode=excluded.mode,
+                         scope_key=excluded.scope_key, reserved_at=excluded.reserved_at,
+                         lease_until=excluded.lease_until""",
+                    (qid, str(device_id), "all", "", moment, expiry),
+                )
+                own_leased[qid] = expiry
+        connection.commit()
+        # Cursor always advances past the last examined row when more may exist.
+        next_after = None
+        if rows and len(rows) == fetch_limit:
+            next_after = int(rows[-1]["id"])
+        for q in questions:
+            q["lease_until"] = own_leased[int(q["id"])]
+        return {"questions": questions, "next_after_id": next_after,
+                "at_cap": len(own_leased) >= cap,
+                "lease_until": min((q["lease_until"] for q in questions), default=None)}
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def pull_deck(limit: int = DEFAULT_DECK_LIMIT, mode: str = "all", *,
@@ -66,7 +191,8 @@ def pull_deck(limit: int = DEFAULT_DECK_LIMIT, mode: str = "all", *,
         if mode == "travel":
             clause += " AND requires_scratchpad=0"
         rows = connection.execute(
-            f"""SELECT * FROM quiz_bank WHERE {clause}
+            f"""SELECT quiz_bank.*, e.evidence_quote FROM quiz_bank
+                LEFT JOIN quiz_evidence e ON e.quiz_id=quiz_bank.id WHERE {clause}
                 ORDER BY difficulty_tier ASC, id ASC LIMIT ?""",
             [*params, limit],
         ).fetchall()

@@ -10,12 +10,13 @@ import base64
 import binascii
 import ipaddress
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from pydantic import BaseModel, Field
@@ -24,6 +25,7 @@ from src import ingest, memory, review, store, tutor, local_index
 from src.config import NOTES_DIR, ROOT, VAULT
 from src.gemini import GeminiError
 from engine import network
+from engine.device_presence import heartbeat
 
 MAX_REQUEST_BYTES = 21 * 1024 * 1024
 MAX_UPLOAD_FILE_BYTES = 15 * 1024 * 1024
@@ -261,6 +263,19 @@ def health() -> dict:
             "notes_dir": str(NOTES_DIR) if NOTES_DIR else None, "retrieval": "local-only"}
 
 
+class SyncHeartbeat(BaseModel):
+    """Sync receipt for this paired installation, not an uploaded review."""
+
+    device_id: str = Field(min_length=1, max_length=120)
+    device_label: str = Field(min_length=1, max_length=40)
+    pending: int = Field(ge=0, le=1000000)
+
+
+@app.post("/api/sync/heartbeat")
+def sync_heartbeat(body: SyncHeartbeat) -> dict:
+    return heartbeat(body.device_id, body.device_label, body.pending)
+
+
 @app.get("/api/state")
 def state() -> dict:
     """Return mastery, FSRS capacity, inactivity, coverage, and retrieval stats."""
@@ -319,9 +334,15 @@ def vault_file(name: str) -> FileResponse:
     return FileResponse(target, media_type=media_type)
 
 
-@app.get("/source")
-def source_file(path: str, page: int | None = None) -> FileResponse:
-    """Serve an exported PDF page source, constrained to the note-export tree."""
+def note_title(path: Path) -> str:
+    """Name of a note without the UUID or export timestamp appended to its file."""
+    stem = re.sub(r"__[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "", path.stem, flags=re.IGNORECASE)
+    stem = re.sub(r"(?:_\d{9}_\d{4}|\d\d_\d\d_\d{4}_\d{5,6}_[AP]M)$", "", stem)
+    return stem.strip().casefold()
+
+
+def resolve_source(path: str) -> Path:
+    """Return the exported PDF for a citation, constrained to the note-export tree."""
     if not NOTES_DIR:
         raise HTTPException(status_code=404, detail="notes directory unavailable")
     candidate = Path(path)
@@ -331,6 +352,8 @@ def source_file(path: str, page: int | None = None) -> FileResponse:
         # Logical citations use category-relative names and prefer searchable derived PDFs.
         if candidate.parts and candidate.parts[0] not in ("original", "compressed"):
             resolved = (NOTES_DIR / "compressed" / candidate).resolve()
+            if not resolved.is_file():
+                resolved = (NOTES_DIR / "original" / candidate).resolve()
         else:
             resolved = (NOTES_DIR / candidate).resolve()
         if not resolved.is_file() and "/" not in path and "\\" not in path:
@@ -341,10 +364,52 @@ def source_file(path: str, page: int | None = None) -> FileResponse:
             ]
             if len(candidates) == 1:
                 resolved = candidates[0].resolve()
+        # A renamed or moved export can still be located by its Samsung UUID.
+        match = re.search(r"__([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.pdf$",
+                          candidate.name, re.IGNORECASE)
+        if not resolved.is_file() and match and ".." not in candidate.parts:
+            matches = {p.resolve() for p in (NOTES_DIR / "compressed").rglob(f"*__{match[1]}.pdf")
+                       if p.is_file() and p.resolve().is_relative_to(NOTES_DIR.resolve())}
+            if len(matches) == 1:
+                resolved = matches.pop()
+        # Older cards cite exports made before names carried a UUID.
+        if not resolved.is_file() and not match and ".." not in candidate.parts:
+            named = {p.resolve() for p in (NOTES_DIR / "compressed").rglob("*.pdf")
+                     if note_title(p) == note_title(candidate) and p.is_file()}
+            if len(named) == 1:
+                resolved = named.pop()
     if not resolved.is_relative_to(NOTES_DIR.resolve()) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="source not found")
     if resolved.suffix.lower() != ".pdf":
         raise HTTPException(status_code=415, detail="only PDF sources are served")
+    return resolved
+
+
+@app.get("/source/info")
+def source_info(path: str) -> dict:
+    """Return the page count for viewers that cannot display a PDF themselves."""
+    import fitz  # PyMuPDF
+    with fitz.open(str(resolve_source(path))) as document:
+        return {"pages": document.page_count}
+
+
+@app.get("/source/page")
+def source_page(path: str, page: int = Query(ge=1)) -> Response:
+    """Render one source page as an image for the Android app."""
+    import fitz  # PyMuPDF
+    with fitz.open(str(resolve_source(path))) as document:
+        if page > document.page_count:
+            raise HTTPException(status_code=404, detail="page not found")
+        sheet = document[page - 1]
+        scale = min(3.0, 1400 / max(1.0, sheet.rect.width), 4000 / max(1.0, sheet.rect.height))
+        image = sheet.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("jpeg", jpg_quality=82)
+    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/source")
+def source_file(path: str, page: int | None = None) -> FileResponse:
+    """Serve an exported PDF page source, constrained to the note-export tree."""
+    resolved = resolve_source(path)
     headers = {"Content-Disposition": f"inline; filename*=UTF-8''{quote(resolved.name)}"}
     if page is not None and page < 1:
         raise HTTPException(status_code=422, detail="page numbers start at 1")

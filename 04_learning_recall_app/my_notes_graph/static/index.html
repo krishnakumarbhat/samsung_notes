@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Recall — study workstation</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#111c2e">
@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <link rel="icon" href="/static/icon-192.png" sizes="192x192">
 <link rel="stylesheet" href="/static/vendor/tailwind.min.css">
-<link rel="stylesheet" href="/static/workstation.css">
+<link rel="stylesheet" href="/static/workstation.css?v=14">
 <link rel="stylesheet" href="/static/vendor/highlight.min.css">
 <!-- Local vendor assets only (CSP: self + inline; offline). KaTeX fonts resolve
      relative to /static/vendor/. Optional math rendering; app works without it. -->
@@ -20,9 +20,9 @@
 <script src="/static/vendor/katex.min.js" defer></script>
 <script src="/static/vendor/auto-render.min.js" defer></script>
 <script src="/static/vendor/highlight.min.js" defer></script>
-<script src="/static/workstation.js" defer></script>
-<script src="/static/flow.js" defer></script>
-<script src="/static/games.js" defer></script>
+<script src="/static/workstation.js?v=14" defer></script>
+<script src="/static/flow.js?v=14" defer></script>
+<script src="/static/games.js?v=14" defer></script>
 </head>
 <body>
 <header>
@@ -32,6 +32,7 @@
     <div class="tagline">your notes, quizzed back at you — spaced repetition built in</div>
   </div>
   <div id="activitypill" class="activitypill"></div>
+  <span id="syncstatus" class="bankstat" role="status" aria-live="polite" onclick="bank.openSync()">Not synced yet</span>
   <div id="duepill" class="duepill" role="status" aria-live="polite">
     <span id="duetxt"></span>
     <button onclick="app.showTab('quiz')">Review</button>
@@ -65,14 +66,15 @@
 </aside>
 
 <div id="main">
-  <nav>
-    <button data-p="quiz" class="on">Quiz</button>
-    <button data-p="bank">Bank</button>
-    <button data-p="games">Games</button>
-    <button data-p="tutor">Tutor</button>
-    <button data-p="studio">Studio</button>
-    <button data-p="progress">Progress</button>
-    <button data-p="history">History</button>
+  <nav aria-label="Main">
+    <button data-p="bank"><span class="navicon" aria-hidden="true">▤</span>Bank</button>
+    <button data-p="quiz" class="on"><span class="navicon" aria-hidden="true">✎</span>Quiz</button>
+    <button data-p="games"><span class="navicon" aria-hidden="true">◆</span>Games</button>
+    <button data-p="progress"><span class="navicon" aria-hidden="true">◔</span>Progress</button>
+    <button data-p="tutor" class="navextra"><span class="navicon" aria-hidden="true">?</span>Tutor</button>
+    <button data-p="studio" class="navextra"><span class="navicon" aria-hidden="true">✦</span>Studio</button>
+    <button data-p="history" class="navextra"><span class="navicon" aria-hidden="true">↺</span>History</button>
+    <button id="navmore" type="button"><span class="navicon" aria-hidden="true">⋯</span>More</button>
   </nav>
 
   <!-- Quiz / Exam pane -->
@@ -92,14 +94,34 @@
 
   <!-- Question bank / mobile study pane -->
   <section id="p-bank" class="pane" aria-label="Question bank, flow rating and mobile sync">
-    <div class="bank-toolbar">
-      <span id="bankstat" class="bankstat" role="status" aria-live="polite">Loading pool…</span>
-      <button class="ghost" type="button" onclick="bank.loadQueue()">Refresh queue</button>
-      <button class="ghost" type="button" onclick="bank.openSync()">Sync &amp; deck</button>
+    <div class="banklayout">
+      <aside id="bankside" class="bankside" aria-label="Browse question bank by folder and concept">
+        <div class="banksidehead">
+          <span class="raillabel">Browse bank</span>
+          <button class="ghost small sheetclose" type="button" onclick="bank.toggleFolders(false)">Done</button>
+          <button class="ghost small" type="button" onclick="bank.clearScope()" title="Show every folder">All</button>
+        </div>
+        <div id="bankscope" class="bankscope" role="status" aria-live="polite">All folders</div>
+        <input id="banknavsearch" type="search" placeholder="Filter folders or concepts…" aria-label="Filter bank folders and concepts">
+        <label class="bankground"><input id="bankgrounded" type="checkbox"> Cited cards only</label>
+        <p class="banklegacynote">Legacy cards without a recorded page still link the note and say “Page not verified”.</p>
+        <div id="banknav" class="banknav"></div>
+        <div class="banksidefoot">
+          <button class="ghost small" type="button" onclick="bank.refreshCatalog()">Refresh folders</button>
+        </div>
+      </aside>
+      <div class="bankmain">
+        <div class="bank-toolbar">
+          <button id="folderbtn" class="ghost" type="button" onclick="bank.toggleFolders(true)">All folders ▾</button>
+          <span id="bankstat" class="bankstat" role="status" aria-live="polite">Loading pool…</span>
+          <button class="ghost" type="button" onclick="bank.loadQueue()">Refresh queue</button>
+          <button class="ghost" type="button" onclick="bank.openSync()">Sync &amp; deck</button>
+        </div>
+        <div id="elopanel" class="elopanel" aria-live="polite" aria-label="Skill rating"></div>
+        <div id="banknotice" class="banknotice" role="status" aria-live="polite"></div>
+        <div id="bankcard"></div>
+      </div>
     </div>
-    <div id="elopanel" class="elopanel" aria-live="polite" aria-label="Skill rating"></div>
-    <div id="banknotice" class="banknotice" role="status" aria-live="polite"></div>
-    <div id="bankcard"></div>
   </section>
 
   <!-- Topic-personalised games pane -->
@@ -173,10 +195,14 @@
 <div id="pdfdrawer" class="drawer" aria-hidden="true" role="dialog" aria-modal="true">
   <div class="drawerbar">
     <span id="pdftitle" class="pdftitle"></span>
+    <span class="pdfpager"><button id="pdfprev" class="ghost" type="button" aria-label="Previous page">←</button>
+      <span id="pdfcount"></span>
+      <button id="pdfnext" class="ghost" type="button" aria-label="Next page">→</button></span>
     <button class="ghost" onclick="app.closePdfDrawer()">Close</button>
   </div>
   <div class="pdfframewrap">
     <iframe id="pdfframe" src="about:blank" title="Source PDF page" allowfullscreen></iframe>
+    <img id="pdfimage" alt="Page of the source note">
   </div>
 </div>
 
@@ -187,18 +213,25 @@
       <h2 id="synctitle">Study deck sync</h2>
       <button class="ghost" type="button" onclick="bank.closeSync()">Close</button>
     </div>
+    <div id="synchelp" class="synchelp" hidden>
+      <p id="synchelptext"></p>
+      <button class="pri" type="button" onclick="bank.autoSync(true)">Try again</button>
+      <a class="ghost apponly" href="recall://tailscale">Open Tailscale</a>
+    </div>
     <div id="syncstats" class="syncstats"></div>
+    <div id="syncpresence" class="syncpresence" role="status" aria-live="polite"></div>
     <div id="networkinfo" class="networkinfo" aria-live="polite"></div>
     <div class="syncactions">
       <button class="pri" type="button" onclick="bank.generate(50)">Generate 50 More Questions</button>
-      <button class="ghost" type="button" onclick="bank.syncMobile()">Sync Mobile</button>
-      <button class="ghost" type="button" onclick="bank.downloadDeck()">Download Offline Study Deck (.json)</button>
-      <label class="ghost filelabel">Upload Study Progress (.json)
+      <button class="ghost" type="button" onclick="bank.syncMobile()">Sync now</button>
+      <button class="ghost" type="button" onclick="bank.saveBankOffline()">Save Bank for Offline</button>
+      <button class="ghost browseronly" type="button" onclick="bank.downloadDeck()">Download Offline Study Deck (.json)</button>
+      <label class="ghost filelabel browseronly">Upload Study Progress (.json)
         <input type="file" id="progressfile" accept="application/json,.json" hidden>
       </label>
     </div>
     <div id="syncprogress" class="syncprogress" role="status" aria-live="polite"></div>
-    <p class="hint">The deck is cached in this browser (IndexedDB). Answers made offline upload automatically on reconnect.</p>
+    <p class="hint">Questions and answers are stored on this device. Answers made offline upload when it reconnects.</p>
   </div>
 </div>
 

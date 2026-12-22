@@ -85,6 +85,8 @@ Environment overrides live in `.env.example`: `QUIZ_PRIMARY_MODEL`,
 | --- | --- | --- |
 | GET | `/api/quiz/stats` | pool / synced / completed / postponed counters |
 | GET | `/api/quiz/queue?limit=25&mode=all\|travel` | interleaved queue for the session |
+| GET | `/api/quiz/catalog` | local folder and concept counts, including cited and travel cards |
+| GET | `/api/quiz/offline_deck?after_id=0&limit=100` | cursor-paginated Bank cache, no review/status changes |
 | GET | `/api/sync/pull_deck?limit=100&mode=all\|travel` | marks returned rows `SYNCED_TO_MOBILE`, trims to <2 MB |
 | GET | `/api/sync/export_deck?limit=200` | file download, no status change |
 | POST | `/api/sync/push_reviews` | appends logs, updates FSRS, sets `ANSWERED`; idempotent by `client_id` |
@@ -129,6 +131,22 @@ time. Every game keeps a per-game, per-topic personal best.
 
 ## Adaptive session, LAN sync and mobile
 
+**Scope and offline study.** Open **Bank** and pick a folder or an exact concept
+from the left rail. A folder includes its subfolders; a concept stays on that
+concept. **Cited cards only** excludes legacy cards without a stored quotation.
+Use **Sync & deck → Save Bank for Offline** before disconnecting from the host.
+The saved questions, answers, and citation text work without it; opening the
+original PDF still requires the host. A browser at `127.0.0.1:8787` with the
+local app running does not need internet to use the Bank.
+
+**Evidence and coverage.** Generation is an explicit online action that sends
+only excerpts from the selected local PDF to the configured model. New cards
+must cite a verbatim excerpt on a real page in that PDF. The generator targets
+up to ten distinct cited cards per concept and can return fewer for sparse
+notes. It does not relabel old page-zero cards as cited. To fill one gap,
+select the concept and generate from **Sync & deck**, or use `--folder` and
+`--concept` with `python3 -m engine.quiz_factory`.
+
 **Interleaving.** Open the **Bank** tab for the local adaptive session (the
 **Quiz** tab is the older Gemini-generated exam and spends metered data).
 `/api/quiz/queue` round-robins note domains
@@ -141,8 +159,14 @@ rating, calls `POST /api/quiz/weakness`; the host returns a same-concept
 variant to insert 8-12 slots later. A correct second pass retires it; a second
 failure marks the concept high priority for the next session.
 
-**LAN sync.** The host binds `0.0.0.0` by default (`RECALL_HOST=127.0.0.1` to
-stay loopback-only). `GET /api/network/info` lists the phone-dialable URLs and
+**LAN sync.** The host normally binds loopback. To keep paired Wi-Fi access on
+after restarts on a trusted network, create `data/lan.enabled` in the app
+directory and restart the app. Remove it and restart to disable LAN access;
+`RECALL_HOST` overrides the marker. On a phone using Wi-Fi, open the laptop's
+Wi-Fi URL, **not** `localhost:8787`. To update an offline installation without
+losing pending reviews, reconnect its original localhost origin via ADB reverse,
+upload study progress, reload the page, then save the Bank again.
+`GET /api/network/info` lists the phone-dialable URLs and
 mDNS state; `GET /api/sync/pull_batch?count=100` returns a compact (<1.5 MB)
 deck and `POST /api/sync/push_reviews` accepts offline reviews. Host headers
 are limited to loopback, `*.local` and private addresses.

@@ -56,11 +56,12 @@ fi
 STARTED_VM=0
 FAILURES=0
 INDEXED=0
+INDEX_STATUS=0
 index_valid_outputs() {
   if (( INDEXED )); then return 0; fi
   INDEXED=1
   echo "Indexing valid standalone compressed outputs..." >&2
-  "$OPENCODE_PYTHON" - <<'PY' 2>&1 | tee -a "$HISTORY/incremental.log" || true
+  if "$OPENCODE_PYTHON" - <<'PY' 2>&1 | tee -a "$HISTORY/incremental.log"; then
 import json
 from src.local_index import index_all
 from src.config import PROJECT_ROOT
@@ -69,6 +70,11 @@ path = PROJECT_ROOT / '02_extracted_notes_pdf/ai_agend_history/stage2_local_inde
 path.write_text(json.dumps(result, indent=2))
 print(json.dumps({key: result.get(key) for key in ('processed','indexed','unchanged','searchable','empty','unreadable')}))
 PY
+    INDEX_STATUS=0
+  else
+    INDEX_STATUS=1
+    echo "Local Recall index refresh failed; inspect incremental.log." >&2
+  fi
 }
 cleanup() {
   local status=$?
@@ -133,6 +139,7 @@ fi
 # Switch to export phase: monitor defers to the exporter guard, which enforces
 # the workspace cap and free-space floor for external per-note staging.
 printf '%s export\n' "$$" > "$EXPORT_FLAG"
+echo "Checking the synchronized note inventory and exporting changed notes..." >&2
 set +e
 "$OPENCODE_PYTHON" -u "$EXPORTER" "$@" 2>&1 | tee -a "$HISTORY/incremental.log"
 EXPORT_STATUS=${PIPESTATUS[0]}
@@ -159,7 +166,7 @@ bash "$APP" 9>&-
 curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8787/api/health
 echo
 
-if (( EXPORT_STATUS || POST_STATUS || FAILURES > 0 )); then
-  echo "Preserved previous files; export_status=$EXPORT_STATUS derived_status=$POST_STATUS failures=$FAILURES. Inspect incremental.log." >&2
+if (( EXPORT_STATUS || POST_STATUS || INDEX_STATUS || FAILURES > 0 )); then
+  echo "Some stages failed; export_status=$EXPORT_STATUS derived_status=$POST_STATUS index_status=$INDEX_STATUS failures=$FAILURES. Inspect incremental.log." >&2
   exit 2
 fi

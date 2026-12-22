@@ -27,6 +27,10 @@ class BatchError(RuntimeError):
     """A batch call failed after every model and every bounded retry."""
 
 
+class BatchAuthError(BatchError):
+    """Generation cannot proceed until credentials are configured or fixed."""
+
+
 class BatchGemini:
     """Minimal batch client: JSON in, JSON out, bounded retries, model fallback."""
 
@@ -88,7 +92,7 @@ class BatchGemini:
              max_output_tokens: int = 4096) -> dict:
         """Return one parsed JSON object, retrying 429/timeouts with full jitter."""
         if not self.api_key or self.api_key.startswith("your_"):
-            raise BatchError("Configure GEMINI_API_KEY before running the quiz factory")
+            raise BatchAuthError("Configure GEMINI_API_KEY before running the quiz factory")
         body = self._body(prompt, system, temperature, max_output_tokens)
         failures: list[str] = []
         for model in dict.fromkeys(self.models):
@@ -105,7 +109,7 @@ class BatchGemini:
                     except Exception:
                         detail = ""
                     if status in (401, 403):
-                        raise BatchError(
+                        raise BatchAuthError(
                             f"Gemini rejected the credentials (HTTP {status}); retries stopped"
                         ) from None
                     if status in (400, 404):

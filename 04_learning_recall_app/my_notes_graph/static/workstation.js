@@ -14,6 +14,9 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (v, d = 0) => (Number.isFinite(+v) ? +v : d);
+/* Legacy bank rows have page_num 0; a fragment must not be invented for them. */
+const pageLabel = page => (page === undefined || page === null || page === '')
+  ? '' : (num(page) > 0 ? ' · p.' + num(page) : ' · Page not verified');
 
 /* ---------- API ---------- */
 class ApiError extends Error {
@@ -30,7 +33,15 @@ async function api(path, body, method = 'POST') {
   return j || {};
 }
 function isMissing(e) { return e instanceof ApiError && (e.status === 404 || e.status === 405); }
-function errText(e) { return isMissing(e) ? 'This endpoint is not available on the running server yet.' : String(e && e.message || e); }
+function errText(e) {
+  if (isMissing(e)) return 'This endpoint is not available on the running server yet.';
+  if (e instanceof TypeError || (e && e.name === 'TypeError')) {
+    return navigator.onLine === false
+      ? 'This device is offline.'
+      : 'Can’t reach your laptop. This part needs it; the Bank tab works without it.';
+  }
+  return String(e && e.message || e);
+}
 
 function toast(text) {
   const t = $('#toast'); if (!t) return;
@@ -58,12 +69,39 @@ function errorState(container, title, error, retry) {
 
 /* ---------- Tabs ---------- */
 function showTab(name) {
-  $$('nav button').forEach(b => b.classList.toggle('on', b.dataset.p === name));
+  if (!document.getElementById('p-' + name)) return;
+  $$('nav button[data-p]').forEach(b => {
+    b.classList.toggle('on', b.dataset.p === name);
+    b.setAttribute('aria-current', b.dataset.p === name ? 'page' : 'false');
+  });
+  document.body.dataset.tab = name;
+  document.body.classList.remove('nav-more', 'sources-open', 'folders-open');
+  const more = $('#navmore');
+  if (more) more.classList.toggle('on', !!document.querySelector('nav .navextra.on'));
+  try { localStorage.setItem('recall.tab', name); } catch (_) { /* private mode */ }
   $$('section.pane').forEach(s => s.classList.toggle('on', s.id === 'p-' + name));
   if (name === 'progress') { if (GRAPH.alpha <= .03) { GRAPH.alpha = .04; startLoop(); } drawGraph(); }
   if (name === 'history') loadHistory();
 }
-$$('nav button').forEach(b => b.addEventListener('click', () => showTab(b.dataset.p)));
+$$('nav button[data-p]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.p)));
+
+/* Reopen where the learner left off; the phone app starts on the offline Bank. */
+const IN_APP = /RecallApp\//.test(navigator.userAgent);
+function restoreTab() {
+  let name = null;
+  try { name = localStorage.getItem('recall.tab'); } catch (_) { /* private mode */ }
+  const button = document.querySelector(`nav button[data-p="${CSS.escape(name || (IN_APP ? 'bank' : 'quiz'))}"]`);
+  if (button) button.click();
+}
+/* Android back button: close the top layer. Returns false when nothing was open. */
+function recallBack() {
+  if ($('#pdfdrawer').classList.contains('open')) { closePdfDrawer(); return true; }
+  if ($('#syncmodal').classList.contains('show')) { bank.closeSync(); return true; }
+  for (const layer of ['folders-open', 'sources-open', 'nav-more']) {
+    if (document.body.classList.contains(layer)) { document.body.classList.remove(layer); return true; }
+  }
+  return false;
+}
 
 /* ---------- Sources & scope ---------- */
 const state = { sources: [], folders: [], selected: new Set() };
@@ -93,10 +131,10 @@ async function refreshSources() {
     renderScopeSelect();
   } catch (e) {
     $('#srclist').replaceChildren();
-    const p = document.createElement('div');
-    p.style.cssText = 'color:var(--dim);font-size:12.5px;padding:6px 2px';
-    p.textContent = 'Sources unavailable: ' + errText(e);
-    $('#srclist').appendChild(p);
+    const box = emptyState('Sources unavailable',
+      errText(e) + ' The rail keeps working with any already-loaded list; retry when the host is reachable.',
+      refreshSources);
+    $('#srclist').appendChild(box);
   }
 }
 function renderRail() {
@@ -380,7 +418,7 @@ function citationChips(cites) {
   cites.forEach(c => {
     if (!c || !c.source) return;
     wrap.appendChild(sourceAnchor(c.source, c.page,
-      'chip', c.source + (c.page ? ' · p.' + c.page : '')));
+      'chip', c.source + pageLabel(c.page)));
   });
   return wrap;
 }
@@ -388,9 +426,12 @@ function citationChips(cites) {
 function sourceAnchor(source, page, cls, text) {
   const a = document.createElement('a');
   a.className = cls; a.target = '_blank'; a.rel = 'noopener';
-  a.href = '/source?path=' + encodeURIComponent(source) + (page ? '#page=' + num(page, 1) : '');
+  const verified = num(page) > 0;
+  a.href = '/source?path=' + encodeURIComponent(source) + (verified ? '#page=' + num(page) : '');
   a.textContent = text;
-  a.addEventListener('click', ev => { ev.preventDefault(); openPdfDrawer(source, page); });
+  a.title = verified ? 'Open at page ' + num(page)
+    : 'Page not verified for this legacy row; the note is still linked.';
+  a.addEventListener('click', ev => { ev.preventDefault(); openPdfDrawer(source, verified ? page : undefined); });
   return a;
 }
 
@@ -487,7 +528,7 @@ async function startQuiz() {
   exam.pending = true;
   stopTimer();
   const card = $('#quizcard');
-  card.replaceChildren(emptyState('Building your session…'));
+  card.replaceChildren(emptyState('Building your session…', 'Writing new questions from your notes. After about 20 seconds the rest come from your saved bank.'));
   try {
     const j = await api('/api/exam/start', {
       sources: scopeSources(),
@@ -503,6 +544,7 @@ async function startQuiz() {
     if (!exam.questions.length) { card.replaceChildren(emptyState('No questions returned', 'The server returned an empty question set for this scope.')); return; }
     renderExam();
     startTimer();
+    if (j.from_bank) window.recallToast?.(`${j.from_bank} of ${exam.questions.length} questions are from your saved bank`);
   } catch (e) {
     card.replaceChildren(emptyState('Could not start session', errText(e), startQuiz));
   } finally {
@@ -618,7 +660,7 @@ function renderQuestion() {
     const cite = document.createElement('span');
     cite.className = 'citation';
     cite.appendChild(sourceAnchor(item.source.source, item.source.page, '',
-      item.source.source + (item.source.page ? ' · p.' + item.source.page : '')));
+      item.source.source + pageLabel(item.source.page)));
     opts.appendChild(cite);
   }
   if (a.feedback) showFeedback(a.feedback, a.choice);
@@ -1119,7 +1161,10 @@ function bindGraph() {
     GRAPH.transform.k = nk;
     drawGraph();
   }, { passive: false });
-  window.addEventListener('resize', drawGraph);
+  // Re-fit after rotation: one cooled step runs the loop's final layout pass.
+  window.addEventListener('resize', () => {
+    if (GRAPH.nodes.length && cv.clientWidth) { GRAPH.alpha = .03; startLoop(); }
+  });
 }
 function launchScope(topic) {
   setTargetedScope(topic);
@@ -1159,16 +1204,40 @@ async function openPdfDrawer(path, page) {
     if (!pick) { toast('No source selected — pick a source in the rail first.'); return; }
     path = pick;
   }
+  if (IN_APP) { await openPageImages(String(path), Math.max(1, num(page, 1))); return; }
   const hit = await probeSource(String(path));
   if (!hit) { toast('Source not found on disk: ' + path); return; }
   if (hit.notPdf) { toast('Only PDF sources can be opened in the viewer.'); return; }
-  const url = '/source?path=' + encodeURIComponent(hit.path) + (page ? '#page=' + num(page, 1) : '');
-  $('#pdftitle').textContent = path + (page ? ' · p.' + page : '');
+  const verified = num(page) > 0;
+  const url = '/source?path=' + encodeURIComponent(hit.path) + (verified ? '#page=' + num(page) : '');
+  $('#pdftitle').textContent = path + pageLabel(page);
   $('#pdfframe').src = url;
   $('#pdfdrawer').classList.add('open');
   $('#pdfdrawer').setAttribute('aria-hidden', 'false');
 }
+/* Android's web view cannot display PDFs, so the laptop sends pages as images. */
+const viewer = { path: '', page: 1, pages: 1 };
+async function openPageImages(path, page) {
+  try {
+    const info = await api('/source/info?path=' + encodeURIComponent(path), undefined, 'GET');
+    viewer.path = path; viewer.pages = Math.max(1, num(info.pages, 1));
+  } catch (e) { toast('Can’t open this note: ' + errText(e)); return; }
+  $('#pdftitle').textContent = path.split('/').pop().replace(/__[0-9a-f-]{36}(?=\.pdf$)/i, '');
+  document.body.classList.add('page-images');
+  $('#pdfdrawer').classList.add('open');
+  $('#pdfdrawer').setAttribute('aria-hidden', 'false');
+  turnPage(Math.min(page, viewer.pages) - viewer.page);
+}
+function turnPage(step) {
+  viewer.page = Math.min(viewer.pages, Math.max(1, viewer.page + step));
+  $('#pdfimage').src = `/source/page?path=${encodeURIComponent(viewer.path)}&page=${viewer.page}`;
+  $('#pdfcount').textContent = `${viewer.page} / ${viewer.pages}`;
+  $('#pdfprev').disabled = viewer.page <= 1;
+  $('#pdfnext').disabled = viewer.page >= viewer.pages;
+  $('.pdfframewrap').scrollTo(0, 0);
+}
 function closePdfDrawer() {
+  $('#pdfimage').removeAttribute('src');
   $('#pdfdrawer').classList.remove('open');
   $('#pdfdrawer').setAttribute('aria-hidden', 'true');
   $('#pdfframe').src = 'about:blank';
@@ -1221,7 +1290,16 @@ async function boot() {
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closePdfDrawer(); });
 
   $('#quizcard').replaceChildren(emptyState('Ready when you are',
-    'Choose a scope, pick sources in the rail (Shift-click opens the PDF), and start a session.'));
+    'Choose what to practise, then start. Use Sources to limit it to certain notes.'));
+
+  document.body.classList.toggle('in-app', IN_APP);
+  $('#pdfprev').addEventListener('click', () => turnPage(-1));
+  $('#pdfnext').addEventListener('click', () => turnPage(1));
+  $('#pdfimage').addEventListener('click', () => $('#pdfimage').classList.toggle('zoomed'));
+  $('#pdfimage').addEventListener('error', () => { if (viewer.path) toast('That page could not be loaded.'); });
+  $('#navmore').addEventListener('click', () => document.body.classList.toggle('nav-more'));
+  $('#main').addEventListener('click', () => document.body.classList.remove('sources-open'));
+  restoreTab();
 
   bindGraph();
   await Promise.allSettled([
@@ -1234,8 +1312,7 @@ async function boot() {
 /* Expose handlers used by inline markup. */
 window.app = {
   showTab, setMode, startQuiz, askTutor, runStudio, studio,
-  openPdfDrawer, closePdfDrawer, uploadFiles
-  , selectVisible, clearSources
+  openPdfDrawer, closePdfDrawer, uploadFiles, selectVisible, clearSources
 };
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

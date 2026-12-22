@@ -1,6 +1,8 @@
 """No-network pedagogical flows, exam confidentiality, and idempotent scheduling."""
 from __future__ import annotations
+import json
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
@@ -70,6 +72,40 @@ class LearningModesTests(unittest.TestCase):
         self.assertIn("6", call.call_args.args[0])
         self.assertNotEqual(second["explanation"], first["explanation"])
         self.assertEqual(learning.intelligence()["observations"], 1)
+
+    def bank(self, *rows):
+        """Create a saved question bank in the temporary database."""
+        from engine import db
+        with learning.connection() as con:
+            con.executescript(db.SCHEMA)
+            for index, pdf in enumerate(rows):
+                con.execute("""INSERT INTO quiz_bank(concept_id,source_pdf,page_num,cognitive_type,question_md,
+                    options_json,correct_index,explanation_md,dedupe_key) VALUES('c',?,2,'INTUITION',?,?,1,'why',?)""",
+                            (pdf, f"Saved {index}?", json.dumps(list("abcd")), str(index)))
+
+    def test_slow_provider_is_filled_from_the_saved_bank_in_the_same_folder(self):
+        self.bank("maths/a.pdf", "other/b.pdf", "maths/c.pdf")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with patch.object(learning, "GENERATION_SECONDS", 0.2, create=True), \
+             patch.object(learning, "snippets", return_value=[{"source": "maths/a.pdf", "page": 1, "text": "t"}]), \
+             patch.object(learning.gemini, "generate_json", side_effect=lambda *a, **k: release.wait(5) and {}):
+            begun = time.time()
+            exam = learning.exam_start(["folder:maths"], "practice", 2, 45)
+            self.assertLess(time.time() - begun, 3)
+            release.set()
+        self.assertEqual({q["source"]["source"] for q in exam["questions"]}, {"maths/a.pdf", "maths/c.pdf"})
+        self.assertEqual([q["id"] for q in exam["questions"]], [1, 2])
+        self.assertEqual(exam["from_bank"], 2)
+        self.assertTrue(learning.exam_answer(exam["id"], 1, 1, False)["feedback"]["correct"])
+
+    def test_provider_error_uses_bank_but_still_surfaces_without_one(self):
+        broken = patch.object(learning.gemini, "generate_json", side_effect=learning.gemini.GeminiError("down"))
+        with broken, self.assertRaisesRegex(learning.gemini.GeminiError, "down"):
+            learning.exam_start([], "practice", 1, 45)
+        self.bank("maths/a.pdf")
+        with broken:
+            self.assertEqual(learning.exam_start([], "practice", 1, 45)["from_bank"], 1)
 
     def test_twenty_five_question_canvas_is_generated_in_five_validated_batches(self):
         responses = []

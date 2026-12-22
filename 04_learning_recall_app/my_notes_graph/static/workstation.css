@@ -221,6 +221,47 @@ nav{overflow-x:auto;max-width:100%;white-space:nowrap;flex-shrink:0}nav button{f
 body.travel-mode .tagline::after{content:" · travel mode";color:var(--green)}
 
 /* ---------- question bank pane ---------- */
+.banklayout{display:grid;grid-template-columns:minmax(210px,258px) minmax(0,1fr);gap:18px;max-width:1040px;margin:0 auto;align-items:start}
+.bankside{position:sticky;top:0;max-height:calc(100vh - 150px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 10px;display:flex;flex-direction:column;gap:8px}
+.banksidehead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.bankscope{font-size:12px;color:var(--ink);font-weight:600;line-height:1.35;overflow-wrap:anywhere;border-left:3px solid var(--accent);padding-left:8px}
+.bankscope.bad{border-left-color:var(--red);color:var(--red)}
+#banknavsearch{width:100%;min-width:0;background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:12.5px/1.4 Inter,system-ui,sans-serif;color:var(--ink)}
+#banknavsearch::placeholder{color:var(--dim)}
+.bankground{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--ink);padding:2px 2px;cursor:pointer;user-select:none}
+.bankground input{width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+.banklegacynote{font-size:12px;line-height:1.45;color:var(--amber);background:var(--amber-soft);border:1px solid #ecd9ae;border-radius:8px;padding:7px 9px;margin:0}
+.banknav{display:flex;flex-direction:column;gap:2px;min-height:60px}
+.banknode{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;background:none;border:1px solid transparent;border-radius:7px;color:var(--ink);padding:6px 8px;font-size:12.5px;line-height:1.35}
+.banknode:hover{background:var(--paper);border-color:var(--line)}
+.banknode.sel{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+.banknode i{font-style:normal;font-family:"JetBrains Mono",monospace;font-size:10.5px;color:var(--dim);flex-shrink:0}
+.banknode.sel i{color:var(--accent)}
+.banknodetext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.bankgroup{margin:1px 0}
+.bankgroup>summary{display:flex;align-items:center;gap:6px;cursor:pointer;list-style:none;padding:6px 4px;border-radius:7px;font-size:12.5px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.bankgroup>summary::-webkit-details-marker{display:none}
+.bankgroup>summary:hover{background:var(--paper)}
+.bankcaret{display:inline-block;color:var(--dim);transition:transform .12s ease;flex-shrink:0;font-size:10px}
+.bankgroup[open]>summary .bankcaret{transform:rotate(90deg)}
+.bankgroupname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bankcount{font-family:"JetBrains Mono",monospace;font-size:10.5px;font-weight:400;color:var(--dim);flex-shrink:0}
+.bankchildren{display:flex;flex-direction:column;gap:2px;margin-left:9px;padding-left:7px;border-left:1px solid var(--line)}
+.bankroot{font-weight:600}
+.bankconcepts{display:flex;flex-direction:column;gap:1px;margin-top:2px}
+.bankconcepts .banknode{font-size:12px;color:var(--dim)}
+.bankconcepts .banknode.sel{color:var(--accent)}
+.banknavempty{font-size:12px;color:var(--dim);line-height:1.45;margin:6px 2px}
+.banksidefoot{margin-top:4px;display:flex;gap:6px}
+.bankside .ghost.small{padding:5px 9px;font-size:11.5px}
+.bankmain{min-width:0}
+.bankquote{margin:12px 0 4px;padding:10px 12px;border-left:3px solid var(--amber);background:var(--paper);border-radius:0 8px 8px 0;font-size:13px;line-height:1.5;color:var(--ink);overflow-wrap:anywhere}
+.bankquotetag{display:block;font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--amber);margin-bottom:4px}
+.banksource{align-self:flex-start;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:6px 0 0}
+@media(max-width:900px){
+  .banklayout{grid-template-columns:1fr;gap:12px}
+  .bankside{position:static;max-height:44vh}
+}
 .bank-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;max-width:720px;margin:0 auto 14px}
 .bankstat{flex:1;min-width:200px;font-family:"JetBrains Mono",monospace;font-size:11.5px;color:var(--dim);letter-spacing:.02em}
 .elopanel{max-width:720px;margin:0 auto 12px;padding:10px 14px;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}
@@ -430,4 +471,155 @@ body.travel-mode .tagline::after{content:" · travel mode";color:var(--green)}
  .duepill #duetxt{display:none}
  .duepill{padding:3px;max-width:none}
  .ctxcontrols{gap:6px}
+}
+
+/* ---------- 2026-12-22: phone app, both orientations ---------- */
+.navicon,#navmore,#folderbtn,.sheetclose,.apponly,.pdfpager,#pdfimage{display:none}
+#syncstatus{cursor:pointer}
+#syncstatus.bad{color:var(--amber)}
+.synchelp{border:1px solid var(--amber);background:var(--amber-soft);border-radius:10px;padding:12px;margin-bottom:12px;font-size:13.5px;display:flex;flex-wrap:wrap;gap:8px}
+.synchelp[hidden]{display:none}
+.synchelp p{flex-basis:100%}
+.synchelp a{text-decoration:none}
+.in-app .apponly{display:inline-flex;align-items:center}
+.in-app .browseronly,.in-app #networkinfo{display:none}
+/* PDF pages as images */
+.page-images .pdfpager{display:flex;align-items:center;gap:8px;color:#e5e7eb;font-size:13px;white-space:nowrap}
+.page-images #pdfimage{display:block;width:100%;height:auto;background:#fff}
+.page-images #pdfimage.zoomed{width:220%;max-width:none}
+.page-images #pdfframe{display:none}
+.pdftitle{flex:1;min-width:0}
+
+/* shared by portrait and landscape phones */
+@media (max-width:760px),(orientation:landscape) and (max-height:520px) and (min-width:560px){
+  html,body{overflow:hidden;overscroll-behavior:none}
+  button,a,select,label{-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+  input,select,textarea{font-size:16px!important}
+  h1,h2,.qq,.trapquestion{font-family:system-ui,sans-serif}
+  .tagline,#activitypill,.duepill,.bankhint,.bankstat:not(#syncstatus),.bank-toolbar .ghost:not(#folderbtn){display:none!important}
+  header{gap:8px;padding:8px 12px;flex-wrap:nowrap}
+  .brand{flex:0 0 auto}
+  .ctxcontrols{margin-left:0;gap:6px}
+  .ctxbtn{min-height:40px;min-width:40px;justify-content:center;padding:6px 10px}
+  .ctxbtn span:last-child{display:none}
+  #syncstatus{flex:1 1 0;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px system-ui,sans-serif;letter-spacing:0;padding:8px 0}
+  #syncstatus::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:6px}
+  #syncstatus.bad::before{background:var(--amber)}
+  .mobile-source-toggle{display:none;min-height:40px;padding:6px 10px;background:var(--paper);color:var(--ink)}
+  body[data-tab=quiz] .mobile-source-toggle,body[data-tab=tutor] .mobile-source-toggle,body[data-tab=studio] .mobile-source-toggle{display:block}
+  #rail{display:none}
+  .pane{padding:12px;min-height:0;min-width:0}
+  #main{min-height:0}
+  /* navigation */
+  nav{padding:0;gap:0;background:var(--card)}
+  nav button,nav button.on{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:52px;padding:4px 2px;font-size:11.5px;border:0;min-width:0}
+  nav button.on{background:var(--accent-soft)}
+  .navicon{display:block;font-size:18px;line-height:1.2}
+  #navmore{display:flex}
+  .navextra{display:none!important}
+  .nav-more .navextra{display:flex!important}
+  /* folder browser becomes a sheet */
+  .banklayout{display:block}
+  #folderbtn{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:40px}
+  .bankside{display:none}
+  .folders-open .bankside{display:flex;position:fixed;inset:0;z-index:90;max-height:none;border:0;border-radius:0;padding:14px}
+  .sheetclose{display:block;margin-left:auto}
+  .bankside .ghost.small{min-height:40px;padding:6px 14px}
+  .banknode,.bankgroup>summary{min-height:42px;font-size:14px}
+  .bank-toolbar{margin-bottom:8px}
+  /* cards */
+  .elopanel{padding:7px 12px;margin-bottom:8px}
+  .elomain strong{font-size:18px}
+  .elochips{display:none}
+  .qcard{padding:14px;box-shadow:none}
+  .qtopic{flex-wrap:wrap;gap:6px;text-transform:none;letter-spacing:0;font:12px system-ui,sans-serif;margin-bottom:6px}
+  .qtopic>span:first-child:not(.modechip){flex-basis:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .badge.tierchip{display:none}
+  .qq{font-size:17px;margin:6px 0 10px;overflow-wrap:anywhere}
+  .bankcard .opt,.opt{min-height:48px;margin:8px 0;padding:11px 12px}
+  .bankactions{margin-top:10px;padding-top:10px}
+  .bankactions .ghost{flex:1;min-height:44px}
+  .ghost,.pri,.modepill,.studiobtn{min-height:42px}
+  .finishbar .ghost{flex:1;padding:8px 4px}
+  .palette{flex-wrap:nowrap;overflow-x:auto}
+  .palbtn{min-width:40px;height:40px}
+  .empty{margin:28px auto}
+  .modal{padding:0;align-items:stretch}
+  .modalbox{width:100%;max-height:none;border:0;border-radius:0}
+  .syncstats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .syncstat{padding:8px 10px;font-size:12px}
+  .syncactions>*{flex:1 1 45%;justify-content:center}
+  .drawer{width:100vw;border:0}
+  .drawerbar{padding:8px 10px}
+  .toast{bottom:74px;max-width:88vw;width:max-content}
+  .hitem{flex-wrap:wrap}
+  .hitem .qt{white-space:normal;flex-basis:60%}
+  body.sources-open #rail{display:flex;top:58px;left:8px;bottom:64px;width:min(340px,calc(100vw - 16px));position:fixed;z-index:80}
+}
+/* portrait: tabs along the bottom, within thumb reach */
+@media (max-width:760px) and (min-height:521px),(max-width:559px){
+  #main{flex-direction:column}
+  nav{order:2;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));overflow:visible;border-top:1px solid var(--line);border-bottom:0;padding-bottom:env(safe-area-inset-bottom)}
+  .nav-more .navextra{order:-1}
+  .nav-more nav{grid-template-columns:repeat(15,minmax(0,1fr))}
+  .nav-more nav button{grid-column:span 3}
+  .nav-more nav .navextra{grid-column:span 5}
+  .grid2{gap:12px}
+  .graphwrap{height:320px;min-height:0}
+}
+/* landscape: tabs on the left, question and answers side by side */
+@media (orientation:landscape) and (max-height:520px) and (min-width:560px){
+  header{padding:3px 12px}
+  .wordmark{font-size:17px}
+  #main{flex-direction:row}
+  nav{order:0;flex-direction:column;width:74px;flex:0 0 74px;overflow-y:auto;overflow-x:hidden;border-right:1px solid var(--line);border-bottom:0}
+  nav button,nav button.on{min-height:44px;flex:1 0 44px;width:100%}
+  .navicon{font-size:15px;line-height:1.1}
+  .pane{padding:8px 12px}
+  .elopanel{display:none}
+  .bank-toolbar{max-width:none;margin-bottom:6px}
+  #folderbtn{min-height:34px;padding:4px 12px}
+  .qcard,.bankcard,.quiz-toolbar,#histwrap,.chatlog,#tutorinputrow,#studioout,#studioinput,.studio-toolbar{max-width:none}
+  .bankcard{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:repeat(4,auto) 1fr;column-gap:18px;align-items:start;padding:10px 14px}
+  .bankcard>*{grid-column:1}
+  .bankcard>.optlist{grid-column:2;grid-row:1/6}
+  .bankcard>.bankactions{grid-column:2;grid-row:6}
+  .bankcard .opt{min-height:44px;margin:0 0 7px;padding:9px 12px}
+  .flow-row{grid-template-columns:repeat(5,minmax(0,1fr))}
+  .flow-row .flowbtn:last-child:nth-child(odd){grid-column:auto}
+  .flowbtn{flex-direction:column;font-size:11.5px;padding:6px 4px;gap:2px}
+  .quiz-toolbar{flex-direction:row;align-items:center;margin-bottom:10px}
+  .grid2{grid-template-columns:1fr 1fr;height:auto}
+  .graphwrap{height:240px;min-height:0;flex:none}
+  .gameshub{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .gamecard{padding:12px}
+  .sudokulayout{grid-template-columns:minmax(0,260px) minmax(0,1fr)}
+  .empty{margin:12px auto}
+  body.sources-open #rail{top:50px;bottom:8px}
+  .toast{bottom:14px}
+}
+/* phone details */
+@media (max-width:760px),(orientation:landscape) and (max-height:520px) and (min-width:560px){
+  .panel,.graphwrap,.coverage-item,.history-session,.history-question{min-width:0;max-width:100%}
+  .panel{padding:12px}
+  .coverage-head{flex-wrap:wrap}
+  .chip{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bankside>*{flex-shrink:0}
+  .banklegacynote{display:none}
+  #p-games.game-active .games-toolbar{display:none}
+  .explain.no{color:var(--ink)}
+  .bankquote{font-size:13px;margin:4px 0}
+  .syncpresence{font-size:12.5px;color:var(--dim);white-space:pre-line;margin-bottom:12px}
+}
+@media (max-width:760px) and (min-height:521px),(max-width:559px){.grid2{grid-template-columns:minmax(0,1fr)}}
+@media (orientation:landscape) and (max-height:520px) and (min-width:560px){
+  .grid2{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .sudokutop{gap:6px;margin-bottom:8px}
+  .gamestagehead{margin-bottom:6px}
+  .gamestagesub{display:none}
+}
+@media (max-width:760px),(orientation:landscape) and (max-height:520px) and (min-width:560px){
+  .coverage-item>*{min-width:0;max-width:100%}
+  .coverage-item>div{flex-wrap:wrap}
+  .coverage-counts{white-space:normal}
 }

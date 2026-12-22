@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 import math
+import random
+import sqlite3
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -16,6 +19,8 @@ SYSTEM = (
 )
 ERROR_TAGS = ("Algebraic/Calculation Slip", "Missed Boundary/Edge Case",
               "Conceptual Misunderstanding", "Forgot Formula")
+GENERATION_SECONDS = 20
+BANK_ERROR_TAGS = {"CALCULATION_STEP": ERROR_TAGS[0], "ADVERSARIAL_TRAP": ERROR_TAGS[1]}
 
 
 def connection():
@@ -151,19 +156,51 @@ def studio(action: str, question: str, sources: list[str]) -> dict:
     return {"id": identifier, "answer": answer, "sources": citations}
 
 
-def exam_start(sources: list[str], mode: str, count: int, duration_minutes: int) -> dict:
-    """Generate source-grounded MCQs; keep answers and explanations on the server."""
-    if mode not in ("practice", "exam") or not 1 <= count <= 25:
-        raise ValueError("Exam mode/count invalid")
-    found = snippets("definitions equations algorithms assumptions theorem examples boundary", sources, k=6)
-    today_start = datetime.combine(date.today(), datetime.min.time())
-    yesterday = today_start - timedelta(days=1)
-    with connection() as con:
-        errors = con.execute("SELECT error_tag FROM learning_events WHERE ts>=? AND ts<? AND correct=0 LIMIT 5",
-                             (yesterday.timestamp(), today_start.timestamp())).fetchall()
-    weaknesses = ", ".join(row[0] for row in errors if row[0])[:200]
-    questions = []
+def bank_questions(sources: list[str], count: int, taken: list[dict]) -> list[dict]:
+    """Pick saved, already validated cards from the same notes; unanswered ones first."""
+    try:
+        with connection() as con:
+            rows = con.execute("""SELECT concept_id,topic_folder,source_pdf,page_num,cognitive_type,
+                question_md,options_json,correct_index,explanation_md FROM quiz_bank
+                WHERE explanation_md<>'' ORDER BY status='ANSWERED', RANDOM()""").fetchall()
+    except sqlite3.OperationalError:
+        return []  # this database has no question bank yet
+
+    def in_scope(concept: str, folder: str, pdf: str) -> bool:
+        for source in sources:
+            if source.startswith("folder:"):
+                if pdf.startswith(source[7:].rstrip("/") + "/"):
+                    return True
+            elif source.startswith("topic:"):
+                if source[6:].casefold() in f"{concept} {folder} {pdf}".casefold():
+                    return True
+            elif pdf == source.removeprefix("note:"):
+                return True
+        return not sources
+
+    seen = {q["question"] for q in taken}
+    picked: list[dict] = []
+    for concept, folder, pdf, page, kind, question, options, answer, explanation in rows:
+        if len(picked) >= count:
+            break
+        choices = json.loads(options)
+        if question in seen or len(choices) != 4 or not in_scope(concept, folder, pdf):
+            continue
+        seen.add(question)
+        picked.append({"question": question, "options": list(map(str, choices)), "correct_index": answer,
+                       "explanation": explanation, "concept": concept[:150],
+                       "error_tag": BANK_ERROR_TAGS.get(kind, ERROR_TAGS[2]), "option_error_tags": [],
+                       "source": {"source": pdf, "page": page}, "selected": None, "marked": False})
+    random.shuffle(picked)
+    return picked
+
+
+def generate_questions(found: list[dict], weaknesses: str, count: int,
+                       questions: list[dict], stop: threading.Event) -> None:
+    """Append validated batches of source-grounded MCQs until done or told to stop."""
     for start in range(0, count, 5):
+        if stop.is_set():
+            return
         subset = found[start % len(found):] + found[:start % len(found)]
         evidence, citations = context_blocks(subset)
         wanted = min(5, count - start)
@@ -195,6 +232,8 @@ def exam_start(sources: list[str], mode: str, count: int, duration_minutes: int)
             f"Error tags: {', '.join(ERROR_TAGS)}. Do not refer to unavailable figures.",
             system=SYSTEM, temperature=.4, max_output_tokens=3500, response_schema=response_schema,
         )
+        if stop.is_set():
+            return
         batch = output.get("questions", [])
         if output.get("insufficient_evidence"):
             raise ValueError("The selected excerpts cannot support this exam; broaden the note selection")
@@ -219,12 +258,51 @@ def exam_start(sources: list[str], mode: str, count: int, duration_minutes: int)
                               "error_tag": item.get("error_tag") if item.get("error_tag") in ERROR_TAGS else ERROR_TAGS[2],
                               "option_error_tags": item.get("option_error_tags", []),
                               "source": cite(item.get("source_id", item.get("source_index")), citations), "selected": None, "marked": False})
+
+
+def exam_start(sources: list[str], mode: str, count: int, duration_minutes: int) -> dict:
+    """Generate source-grounded MCQs; keep answers and explanations on the server."""
+    if mode not in ("practice", "exam") or not 1 <= count <= 25:
+        raise ValueError("Exam mode/count invalid")
+    found = snippets("definitions equations algorithms assumptions theorem examples boundary", sources, k=6)
+    today_start = datetime.combine(date.today(), datetime.min.time())
+    yesterday = today_start - timedelta(days=1)
+    with connection() as con:
+        errors = con.execute("SELECT error_tag FROM learning_events WHERE ts>=? AND ts<? AND correct=0 LIMIT 5",
+                             (yesterday.timestamp(), today_start.timestamp())).fetchall()
+    weaknesses = ", ".join(row[0] for row in errors if row[0])[:200]
+    questions: list[dict] = []
+    failure: list[Exception] = []
+    stop = threading.Event()
+
+    def work() -> None:
+        try:
+            generate_questions(found, weaknesses, count, questions, stop)
+        except (gemini.GeminiError, ValueError) as error:
+            failure.append(error)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(GENERATION_SECONDS)
+    ready = list(questions)
+    saved = bank_questions(sources, count - len(ready), ready) if len(ready) < count else []
+    if saved:
+        stop.set()  # a slow or failed provider must not hold up studying
+        questions = ready + saved
+        for number, item in enumerate(questions, 1):
+            item["id"] = number
+    else:
+        worker.join()
+        if failure:
+            raise failure[0]
+        if len(questions) != count:
+            raise gemini.GeminiError("Question generation stopped early; try again")
     identifier = str(uuid.uuid4())
     deadline = time.time() + max(1, min(180, duration_minutes)) * 60
     data = {"id": identifier, "questions": questions, "mode": mode, "deadline": deadline, "finished": False}
     save_session(identifier, "exam", data)
     memory.record_study_day()
-    return {**{key: data[key] for key in ("id", "mode", "deadline")},
+    return {**{key: data[key] for key in ("id", "mode", "deadline")}, "from_bank": len(saved),
             "questions": [{key: q[key] for key in ("id", "question", "options", "source", "marked", "selected")} for q in questions]}
 
 

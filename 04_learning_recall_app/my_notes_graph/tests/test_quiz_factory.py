@@ -9,10 +9,23 @@ from email.message import Message
 import pytest
 
 from engine import quiz_factory as factory
-from engine.gemini_batch import BatchError, BatchGemini
+from engine.gemini_batch import BatchAuthError, BatchError, BatchGemini
 from tests.bank_fixtures import (
     FakeClient, add_card, batch_payload, make_db, sqlite_rows,
 )
+
+EVIDENCE = "Use the power rule; the answer follows directly from the exponent."
+
+
+def cited_payload(count: int) -> dict:
+    payload = batch_payload(count)
+    for question in payload["questions"]:
+        question.update(excerpt_index=1, evidence_quote=EVIDENCE)
+    return payload
+
+
+def cited_chunks(target: factory.Target) -> list[factory.Excerpt]:
+    return [factory.Excerpt(target.source_pdf, 7, EVIDENCE)]
 
 
 # --------------------------------------------------------------------------- mix
@@ -94,7 +107,7 @@ def test_build_prompt_states_the_plan_and_never_uses_latex_bracket_delimiters():
     """The prompt carries the concept, the exact plan, and the JSON contract."""
     types = factory.plan_types(4, 0)
     prompt = factory.build_prompt(factory.Target("Algebra", "maths", "maths/algebra.pdf"),
-                                  [("maths/algebra.pdf", "Matrix text")], types)
+                                  [factory.Excerpt("maths/algebra.pdf", 2, "Matrix text")], types)
     assert "Concept: Algebra" in prompt
     assert prompt.count("questions") >= 2
     for name in types:
@@ -108,12 +121,12 @@ def test_factory_checkpoints_each_batch_and_stops_at_target(tmp_path):
     """A run commits the validated batch immediately and honours the target."""
     path = make_db(tmp_path)
     add_card(path)
-    client = FakeClient(batch_payload(5))
+    client = FakeClient(cited_payload(5))
     studied = factory.QuizFactory(
         path=str(path), client=client,
         inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
                     "title": "algebra", "bytes": 10}],
-        chunk_provider=lambda target: [("maths/algebra.pdf", "Matrix rank")],
+        chunk_provider=cited_chunks,
         pause=0, sleep=lambda seconds: None,
     )
     report = studied.run(5)
@@ -126,6 +139,8 @@ def test_factory_checkpoints_each_batch_and_stops_at_target(tmp_path):
     assert {row["cognitive_type"] for row in rows} == set(factory.COGNITIVE_TYPES)
     assert all(row["status"] == "STAGED" for row in rows)
     assert all(row["batch_id"] for row in rows)
+    assert sqlite_rows(path, "SELECT DISTINCT evidence_quote FROM quiz_evidence") == [{"evidence_quote": EVIDENCE}]
+    assert sqlite_rows(path, "SELECT DISTINCT page_num FROM quiz_bank") == [{"page_num": 7}]
 
 
 def test_second_run_same_batch_is_counted_as_duplicate_not_stored_twice(tmp_path):
@@ -134,9 +149,9 @@ def test_second_run_same_batch_is_counted_as_duplicate_not_stored_twice(tmp_path
     add_card(path)
     inventory = [{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
                   "title": "algebra", "bytes": 10}]
-    client = FakeClient(batch_payload(5))
+    client = FakeClient(cited_payload(5))
     studied = factory.QuizFactory(path=str(path), client=client, inventory=inventory,
-                                  chunk_provider=lambda target: [("a", "text")],
+                                  chunk_provider=cited_chunks,
                                   pause=0, sleep=lambda seconds: None)
     studied.run(5)
     second = studied.run(10, max_batches=1)
@@ -148,17 +163,19 @@ def test_a_schema_error_is_reported_and_nothing_is_committed(tmp_path):
     """A malformed model answer costs one batch, never a corrupted bank."""
     path = make_db(tmp_path)
     add_card(path)
-    client = FakeClient({"questions": batch_payload(3)["questions"]})
+    payload = cited_payload(1)
+    payload["questions"][0]["evidence_quote"] = "This fabricated quote is not in the note."
+    client = FakeClient(payload)
     studied = factory.QuizFactory(
         path=str(path), client=client,
         inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
                     "title": "algebra", "bytes": 10}],
-        chunk_provider=lambda target: [("a", "text")],
+        chunk_provider=cited_chunks,
         pause=0, sleep=lambda seconds: None,
     )
     report = studied.run(5, max_batches=1)
     assert report.rejected == 1 and report.inserted == 0
-    assert "4-6 questions" in report.errors[0]
+    assert "not found in the cited note" in report.errors[0]
     assert sqlite_rows(path, "SELECT id FROM quiz_bank") == []
 
 
@@ -166,13 +183,13 @@ def test_a_client_failure_backs_off_then_keeps_going(tmp_path):
     """A BatchError is recorded, the worker waits, and the next batch still runs."""
     path = make_db(tmp_path)
     add_card(path)
-    client = FakeClient(BatchError("rate limited"), batch_payload(4))
+    client = FakeClient(BatchError("rate limited"), cited_payload(4))
     slept: list[float] = []
     studied = factory.QuizFactory(
         path=str(path), client=client,
         inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
                     "title": "algebra", "bytes": 10}],
-        chunk_provider=lambda target: [("a", "text")],
+        chunk_provider=cited_chunks,
         pause=0, sleep=slept.append,
     )
     report = studied.run(4, max_batches=2)
@@ -189,12 +206,44 @@ def test_dry_run_builds_prompts_without_calling_the_model(tmp_path):
         path=str(path), client=client,
         inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
                     "title": "algebra", "bytes": 10}],
-        chunk_provider=lambda target: [("a", "text")],
+        chunk_provider=cited_chunks,
         pause=0, sleep=lambda seconds: None,
     )
     report = studied.run(5, max_batches=1, dry_run=True)
     assert client.calls == [] and report.inserted == 5
     assert sqlite_rows(path, "SELECT id FROM quiz_bank") == []
+
+
+def test_scoped_factory_stops_at_ten_cited_questions(tmp_path):
+    path = make_db(tmp_path)
+    add_card(path)
+    first, second = cited_payload(5), cited_payload(5)
+    for question in second["questions"]:
+        question["question_md"] = question["question_md"].replace("check", "exercise variation")
+    client = FakeClient(first, second)
+    studied = factory.QuizFactory(
+        path=str(path), client=client,
+        inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
+                    "title": "algebra", "bytes": 10}],
+        chunk_provider=cited_chunks, pause=0,
+    )
+    report = studied.run(20, folder="maths", concept_id="Algebra")
+    assert report.inserted == 10 and len(client.calls) == 2
+    assert "Algebra check 0" in client.calls[1]["prompt"]
+
+
+def test_auth_failure_does_not_retry_across_concepts(tmp_path):
+    path = make_db(tmp_path)
+    add_card(path)
+    client = FakeClient(BatchAuthError("invalid credentials"))
+    studied = factory.QuizFactory(
+        path=str(path), client=client,
+        inventory=[{"path": "x", "relative": "maths/algebra.pdf", "folder": "maths",
+                    "title": "algebra", "bytes": 10}],
+        chunk_provider=cited_chunks, pause=0,
+    )
+    report = studied.run(20)
+    assert report.credentials_blocked and report.inserted == 0 and len(client.calls) == 1
 
 
 # --------------------------------------------------------------- batch client

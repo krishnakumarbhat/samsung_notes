@@ -16,7 +16,7 @@ from pathlib import Path
 
 from src.config import RECALL_DB
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS quiz_bank(
@@ -38,10 +38,16 @@ CREATE TABLE IF NOT EXISTS quiz_bank(
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     dedupe_key TEXT NOT NULL UNIQUE,
     batch_id TEXT NOT NULL DEFAULT '',
-    postponed_until REAL
+    postponed_until REAL,
+    reserved_device_id TEXT
 );
 CREATE INDEX IF NOT EXISTS quiz_bank_status_idx ON quiz_bank(status, difficulty_tier);
 CREATE INDEX IF NOT EXISTS quiz_bank_concept_idx ON quiz_bank(concept_id);
+
+CREATE TABLE IF NOT EXISTS quiz_evidence(
+    quiz_id INTEGER PRIMARY KEY REFERENCES quiz_bank(id) ON DELETE CASCADE,
+    evidence_quote TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS flow_review_logs(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -161,6 +167,23 @@ CREATE TABLE IF NOT EXISTS fsrs_logs(
     difficulty REAL,
     mistake_pattern TEXT NOT NULL DEFAULT ''
 );
+
+
+-- Per-question device reservations: one active lease per quiz bank row so two
+-- devices can never receive the same card while a lease is live.  Expired
+-- leases are reused; the table is the durable source of truth across processes.
+CREATE TABLE IF NOT EXISTS device_reservations(
+    quiz_id INTEGER PRIMARY KEY REFERENCES quiz_bank(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'all',
+    scope_key TEXT NOT NULL DEFAULT '',
+    reserved_at REAL NOT NULL,
+    lease_until REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_reservations_device_idx
+    ON device_reservations(device_id, lease_until);
+CREATE INDEX IF NOT EXISTS device_reservations_until_idx
+    ON device_reservations(lease_until);
 """
 
 UPSERTS = (
@@ -190,6 +213,13 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 def ensure_schema(connection: sqlite3.Connection) -> sqlite3.Connection:
     """Create the question-bank tables and stamp their schema version once."""
     connection.executescript(SCHEMA)
+    try:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(quiz_bank)")}
+        if "reserved_device_id" not in columns:
+            connection.execute("ALTER TABLE quiz_bank ADD COLUMN reserved_device_id TEXT")
+            connection.commit()
+    except sqlite3.Error:
+        pass
     for statement in UPSERTS:
         connection.execute(statement, (str(SCHEMA_VERSION),))
     connection.commit()

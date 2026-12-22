@@ -36,6 +36,9 @@ W_TIER = 0.5
 W_RECYCLED = -0.75
 TEMPERATURE = 0.45
 RECYCLE_REST_HOURS = 20.0
+DEVICE_LEASE_SECONDS = 900
+DEVICE_QUEUE_CAP = 25
+DEVICE_OFFLINE_CAP = 50
 
 
 def daily_seed(session_id: str = "default", path: str | None = None,
@@ -160,7 +163,9 @@ def _due_of(connection, concept_id: str, now: float) -> float:
 
 def candidates(*, mode: str = "all", session_id: str = "default",
                path: str | None = None, now: float | None = None,
-               seed: int | None = None, recycle: bool = False) -> list[dict]:
+               seed: int | None = None, recycle: bool = False,
+               folder: str = "", concept_id: str = "", grounded_only: bool = False,
+                device_id: str | None = None) -> list[dict]:
     """Return servable questions ordered by urgency and tier distance.
 
     With ``seed`` the order is a seeded sample instead of a fixed sort: each
@@ -178,30 +183,60 @@ def candidates(*, mode: str = "all", session_id: str = "default",
     revive_postponed(path=path, now=moment)
     connection = db.open_database(path)
     try:
+        pass
+    except Exception:
+        pass
+    try:
         state = _session(connection, session_id)
         tier = int(state["target_tier"])
         clause = "q.status IN ('STAGED','SYNCED_TO_MOBILE') AND (q.postponed_until IS NULL OR q.postponed_until<=?)"
         params: list[object] = [moment]
+        if device_id:
+            clause += (" AND (NOT EXISTS (SELECT 1 FROM device_reservations dr "
+                       "WHERE dr.quiz_id=q.id AND dr.lease_until>?) "
+                       "OR EXISTS (SELECT 1 FROM device_reservations dr "
+                       "WHERE dr.quiz_id=q.id AND dr.device_id=? AND dr.lease_until>?))")
+            params.extend([moment, str(device_id), moment])
+        else:
+            clause += " AND NOT EXISTS (SELECT 1 FROM device_reservations dr WHERE dr.quiz_id=q.id AND dr.lease_until>? )"
+            params.append(moment)
         if mode == "travel":
             clause += " AND q.requires_scratchpad=0"
+        scope, scope_params = scope_filter(folder, concept_id)
+        if grounded_only:
+            scope += " AND e.quiz_id IS NOT NULL"
         rows = connection.execute(
-            f"""SELECT q.*, COALESCE(f.due, ?) AS concept_due
+            f"""SELECT q.*, e.evidence_quote, COALESCE(f.due, ?) AS concept_due
                 FROM quiz_bank q LEFT JOIN fsrs_cards f ON f.topic=q.concept_id
-                WHERE {clause}""",
-            [moment, *params],
+                LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+                WHERE {clause}{scope}""",
+            [moment, *params, *scope_params],
         ).fetchall()
         items = [dict(row) for row in rows]
         if recycle:
             travel = " AND q.requires_scratchpad=0" if mode == "travel" else ""
+            if device_id:
+                travel += (" AND (NOT EXISTS (SELECT 1 FROM device_reservations dr WHERE dr.quiz_id=q.id AND dr.lease_until>?)"
+                           " OR EXISTS (SELECT 1 FROM device_reservations dr WHERE dr.quiz_id=q.id AND dr.device_id=? AND dr.lease_until>?))")
+            else:
+                travel += " AND NOT EXISTS (SELECT 1 FROM device_reservations dr WHERE dr.quiz_id=q.id AND dr.lease_until>?)"
             rested = moment - RECYCLE_REST_HOURS * 3600.0
+            recycle_params: list[object] = [moment]
+            if device_id:
+                recycle_params.extend([moment, str(device_id), moment])
+            else:
+                recycle_params.append(moment)
+            recycle_params.extend(scope_params)
+            recycle_params.append(rested)
             for row in connection.execute(
-                    f"""SELECT q.*, f.due AS concept_due
+                    f"""SELECT q.*, e.evidence_quote, f.due AS concept_due
                         FROM quiz_bank q JOIN fsrs_cards f ON f.topic=q.concept_id
-                        WHERE q.status='ANSWERED' AND f.due<=?{travel}
+                        LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+                        WHERE q.status='ANSWERED' AND f.due<=?{travel}{scope}
                           AND NOT EXISTS (
                               SELECT 1 FROM flow_review_logs r WHERE r.quiz_id=q.id
                               AND (julianday(r.reviewed_at)-2440587.5)*86400.0>?)""",
-                    (moment, rested)):
+                    tuple(recycle_params)):
                 item = dict(row)
                 item["recycled"] = True
                 items.append(item)
@@ -217,6 +252,7 @@ def candidates(*, mode: str = "all", session_id: str = "default",
                WHERE priority=1 AND resolved=1""")}
         if seed is None:
             items.sort(key=lambda item: (
+                not item["evidence_quote"],
                 str(item["concept_id"]) not in boosted,
                 item["concept_due"] > moment,
                 float(item["concept_due"]),
@@ -238,7 +274,8 @@ def candidates(*, mode: str = "all", session_id: str = "default",
             item["elo"] = round(rating)
             item["predicted_success"] = round(chance, 3)
             item["_score"] = (
-                W_BOOSTED * (str(item["concept_id"]) in boosted)
+                2.0 * bool(item["evidence_quote"])
+                + W_BOOSTED * (str(item["concept_id"]) in boosted)
                 + W_OVERDUE * (float(item["concept_due"]) <= moment)
                 + W_ELO_MATCH * elo.match_score(chance, target)
                 + W_TIER * (1.0 - abs(int(item["difficulty_tier"]) - tier) / 4.0)
@@ -353,26 +390,81 @@ def postpone_quiz(quiz_id: int, *, hours: float = TRAVEL_POSTPONE_HOURS,
 
 def build_queue(*, limit: int = 25, mode: str = "all", session_id: str = "default",
                 path: str | None = None, postpone_travel: bool = True,
-                seed: int | None = None, recycle: bool = False) -> dict:
+                seed: int | None = None, recycle: bool = False,
+                folder: str = "", concept_id: str = "", grounded_only: bool = False,
+                device_id: str | None = None, now: float | None = None) -> dict:
     """Return the interleaved queue plus the session state that shaped it."""
     if mode not in ("all", "travel"):
         raise ValueError("mode must be 'all' or 'travel'")
+    moment = time.time() if now is None else float(now)
     postponed = apply_travel_postponement(path) if mode == "travel" and postpone_travel else 0
     state = session_state(session_id, path)
-    items = candidates(mode=mode, session_id=session_id, path=path,
-                       seed=seed, recycle=recycle)
+    device_recycle = False if device_id else recycle
+    items = candidates(mode=mode, session_id=session_id, path=path, now=moment,
+                       seed=seed, recycle=device_recycle, folder=folder, concept_id=concept_id,
+                       grounded_only=grounded_only, device_id=device_id)
+    available_count = len(items)
+    lease_until = None
+    if device_id:
+        limit = min(int(limit), DEVICE_QUEUE_CAP)
+        chosen_items, lease_until = reserve_quiz_items(
+            device_id=device_id, items=items, limit=max(1, int(limit)),
+            mode=mode, scope_key=f"{folder}|{concept_id}|{grounded_only}",
+            path=path, now=moment)
+        items = chosen_items
     queue = interleaving.build_session(items, max(1, int(limit)))
     return {
         "mode": mode,
+        "scope": {"folder": folder, "concept_id": concept_id},
         "seed": seed,
         "recycled": sum(1 for item in queue if item.get("recycled")),
         "session": state,
-        "available": len(items),
+        "available": available_count,
         "postponed": postponed,
         "count": len(queue),
+        "lease_until": lease_until,
         "domains": interleaving.domain_counts(queue),
         "questions": queue,
     }
+
+
+def scope_filter(folder: str, concept_id: str) -> tuple[str, list[str]]:
+    """Use a literal path segment prefix, not wildcards in folder names."""
+    sql, values = "", []
+    if folder:
+        sql += " AND (q.topic_folder=? OR instr(q.topic_folder, ?)=1)"
+        values.extend((folder, folder + "/"))
+    if concept_id:
+        sql += " AND q.concept_id=?"
+        values.append(concept_id)
+    return sql, values
+
+
+def catalog(path: str | None = None) -> dict:
+    """Describe local bank coverage, including cards already reviewed."""
+    connection = db.open_database(path)
+    try:
+        rows = connection.execute("""
+            SELECT topic_folder,concept_id,COUNT(*) AS count,
+                   SUM(requires_scratchpad=0) AS travel_count,
+                   COUNT(e.quiz_id) AS grounded_count,
+                   SUM(requires_scratchpad=0 AND e.quiz_id IS NOT NULL) AS grounded_travel_count
+            FROM quiz_bank q LEFT JOIN quiz_evidence e ON e.quiz_id=q.id
+            GROUP BY topic_folder,concept_id
+            ORDER BY topic_folder COLLATE NOCASE, concept_id COLLATE NOCASE
+        """).fetchall()
+    finally:
+        connection.close()
+    groups: dict[str, dict] = {}
+    counts = ("count", "travel_count", "grounded_count", "grounded_travel_count")
+    for row in rows:
+        folder = row["topic_folder"]
+        group = groups.setdefault(folder, {"folder": folder, "concepts": [], **dict.fromkeys(counts, 0)})
+        group["concepts"].append({key: row[key] for key in ("concept_id", *counts)})
+        for key in counts:
+            group[key] += row[key]
+    return {"folders": list(groups.values()),
+            **{key: sum(group[key] for group in groups.values()) for key in counts}}
 
 
 def stats(path: str | None = None) -> dict:
@@ -405,5 +497,88 @@ def stats(path: str | None = None) -> dict:
                 "SELECT COUNT(*) FROM concept_leech WHERE needs_simplified=1").fetchone()[0]),
             "by_type": by_type,
         }
+    finally:
+        connection.close()
+
+
+def _clean_expired_reservations(connection, now: float) -> None:
+    connection.execute("DELETE FROM device_reservations WHERE lease_until<=?", (float(now),))
+
+
+def reserve_quiz_items(*, device_id: str, items: list[dict], limit: int,
+                      mode: str = "all", scope_key: str = "",
+                      path: str | None = None, now: float | None = None,
+                      lease_seconds: int = DEVICE_LEASE_SECONDS) -> tuple[list[dict], float]:
+    """Atomically reserve up to ``limit`` quiz rows for one device.
+
+    Returns the reserved subset of ``items`` and the lease expiry (epoch
+    seconds).  The same device's live leases are renewed and returned first, so
+    a repeated request is idempotent; rows leased to another device are skipped
+    until their lease expires.
+    """
+    moment = time.time() if now is None else float(now)
+    expiry = moment + float(lease_seconds)
+    connection = db.open_database(path)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _clean_expired_reservations(connection, moment)
+        # map item id -> item (the eligible, unanswered candidate set)
+        by_id = {int(item["id"]): item for item in items}
+        eligible_ids = set(by_id.keys())
+        # Drop stale leases: questions no longer eligible (answered, postponed,
+        # or filtered out by scope) release their reservation so the pool is not
+        # stranded.  Scoped to this device's own leases plus any lease on an
+        # ineligible row held by anyone.
+        stale = [r["quiz_id"] for r in connection.execute(
+            """SELECT dr.quiz_id FROM device_reservations dr
+               LEFT JOIN quiz_bank q ON q.id=dr.quiz_id
+               WHERE dr.lease_until>?
+                 AND (q.id IS NULL OR q.status NOT IN ('STAGED','SYNCED_TO_MOBILE')
+                      OR COALESCE(q.postponed_until,0)>?)""",
+            (moment, moment)).fetchall()]
+        for qid in stale:
+            connection.execute("DELETE FROM device_reservations WHERE quiz_id=?", (int(qid),))
+        # rows currently leased to this device and still eligible
+        own = {int(r["quiz_id"]) for r in connection.execute(
+            "SELECT quiz_id FROM device_reservations WHERE device_id=? AND lease_until>?",
+            (str(device_id), moment)).fetchall()}
+        own_eligible = sorted(own & eligible_ids)
+        # rows leased to anyone else that are still live
+        taken = {int(r["quiz_id"]) for r in connection.execute(
+            "SELECT quiz_id FROM device_reservations WHERE lease_until>?",
+            (moment,)).fetchall()}
+        chosen_ids: list[int] = []
+        # 1. Reuse this device's own live leases first (idempotent repeat), even
+        #    when the device is at its global cap.
+        for qid in own_eligible:
+            if len(chosen_ids) >= limit:
+                break
+            chosen_ids.append(qid)
+        # 2. Allocate new unleased rows only while under the cap.
+        if len(chosen_ids) < limit:
+            for item in items:
+                qid = int(item["id"])
+                if qid in chosen_ids or qid in taken:
+                    continue
+                chosen_ids.append(qid)
+                if len(chosen_ids) >= limit:
+                    break
+        # upsert leases for everything we hand out
+        for qid in chosen_ids:
+            connection.execute(
+                """INSERT INTO device_reservations(quiz_id, device_id, mode, scope_key, reserved_at, lease_until)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(quiz_id) DO UPDATE SET
+                     device_id=excluded.device_id, mode=excluded.mode,
+                     scope_key=excluded.scope_key, reserved_at=excluded.reserved_at,
+                     lease_until=excluded.lease_until""",
+                (qid, str(device_id), str(mode), str(scope_key), moment, expiry),
+            )
+        connection.commit()
+        chosen_items = [by_id[qid] for qid in chosen_ids if qid in by_id]
+        return chosen_items, expiry
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()

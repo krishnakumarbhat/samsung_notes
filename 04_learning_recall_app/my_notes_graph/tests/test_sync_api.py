@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from engine.routes import router
+from engine import db
 from engine.sync_bridge import MAX_DECK_BYTES
 from tests.bank_fixtures import (
     add_card, add_question, bulk_questions, make_db, sqlite_rows,
@@ -25,6 +26,51 @@ def api(tmp_path, monkeypatch):
     application.include_router(router)
     with TestClient(application) as client:
         yield client, path
+
+
+def test_bank_catalog_and_scope_intersection(api):
+    client, path = api
+    target = add_question(path, folder="Math/Linear", concept="Basis")
+    add_question(path, folder="Math/Linear", concept="Rank")
+    add_question(path, folder="Math/Linear Algebra", concept="Basis", text="A different folder")
+    add_question(path, folder="Mathematics", concept="Basis", text="Not a descendant")
+    connection = db.open_database(path)
+    try:
+        connection.execute("INSERT INTO quiz_evidence VALUES (?, ?)", (target, "Local note excerpt"))
+        connection.commit()
+    finally:
+        connection.close()
+    catalog = client.get("/api/quiz/catalog").json()
+    assert catalog["count"] == 4 and catalog["grounded_count"] == 1
+    assert {group["folder"] for group in catalog["folders"]} == {
+        "Math/Linear", "Math/Linear Algebra", "Mathematics",
+    }
+    def queue(**params):
+        response = client.get("/api/quiz/queue", params=params)
+        assert response.status_code == 200
+        return response.json()["questions"]
+
+    assert [row["id"] for row in queue(folder="Math/Linear", concept_id="Basis")] == [target]
+    assert len(queue(folder="Math", concept_id="Basis")) == 2
+    assert queue(folder="Math/Linear", concept_id="basis") == []
+    assert [row["evidence_quote"] for row in queue(grounded_only=True)] == ["Local note excerpt"]
+    deck = client.get("/api/sync/export_deck").json()
+    assert any(row["evidence_quote"] == "Local note excerpt" for row in deck["questions"])
+
+
+def test_offline_bank_pages_are_complete_and_do_not_mutate_status(api):
+    client, path = api
+    ids = [add_question(path, text=f"Question {i}") for i in range(3)]
+    add_question(path, text="Answered", status="ANSWERED")
+    first = client.get("/api/quiz/offline_deck", params={"limit": 2}).json()
+    assert [card["id"] for card in first["questions"]] == ids[:2]
+    assert first["next_after_id"] == ids[1]
+    final = client.get("/api/quiz/offline_deck", params={"after_id": ids[1]}).json()
+    assert [card["id"] for card in final["questions"]] == ids[2:]
+    assert final["next_after_id"] is None
+    assert [row["status"] for row in sqlite_rows(path, "SELECT status FROM quiz_bank ORDER BY id")] == [
+        "STAGED", "STAGED", "STAGED", "ANSWERED",
+    ]
 
 
 def review_body(quiz_id: int, **overrides) -> dict:
@@ -313,3 +359,34 @@ def test_bank_routes_are_mounted_on_the_real_application(tmp_path, monkeypatch):
     assert {"/api/sync/pull_deck", "/api/sync/push_reviews", "/api/quiz/queue",
             "/api/quiz/stats", "/api/quiz/postpone", "/api/quiz/flow",
             "/api/sync/export_deck", "/manifest.webmanifest", "/sw.js"} <= paths
+
+
+def test_device_queue_leases_are_exclusive_and_expire(api):
+    """A queue page is leased to one device; an expired lease is reusable."""
+    client, path = api
+    ids = [add_question(path, text=f"Question {i}") for i in range(6)]
+    first = client.get("/api/quiz/queue", params={"device_id": "dev-a", "limit": 3}).json()
+    second = client.get("/api/quiz/queue", params={"device_id": "dev-b", "limit": 3}).json()
+    assert first["lease_until"] and second["lease_until"]
+    assert {q["id"] for q in first["questions"]}.isdisjoint(
+        {q["id"] for q in second["questions"]})
+    assert first["lease_until"] > 0
+    connection = db.open_database(path)
+    try:
+        connection.execute("UPDATE device_reservations SET lease_until=0 WHERE device_id='dev-a'")
+        connection.commit()
+    finally:
+        connection.close()
+    again = client.get("/api/quiz/queue", params={"device_id": "dev-c", "limit": 10}).json()
+    assert {q["id"] for q in first["questions"]} <= {q["id"] for q in again["questions"]}
+
+
+def test_offline_deck_device_reserve_is_bounded_and_leased(api):
+    """A device-specific offline page never claims the whole bank at once."""
+    client, path = api
+    bulk_questions(path, 60)
+    deck = client.get("/api/quiz/offline_deck",
+                      params={"device_id": "phone-1", "limit": 200}).json()
+    assert 0 < len(deck["questions"]) <= 50
+    assert deck["lease_until"]
+    assert all(q["lease_until"] == deck["lease_until"] for q in deck["questions"])

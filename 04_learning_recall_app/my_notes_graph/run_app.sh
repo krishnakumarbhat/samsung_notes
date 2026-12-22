@@ -38,6 +38,7 @@ if [[ "${1:-}" == "--stop" ]]; then
       kill -TERM "$pid" 2>/dev/null || true
       for _ in $(seq 1 20); do
         kill -0 "$pid" 2>/dev/null || break
+        [[ "$(ps -p "$pid" -o stat=)" != Z* ]] || break
         sleep 1
       done
       if kill -0 "$pid" 2>/dev/null && [[ "$(ps -p "$pid" -o stat=)" != Z* ]]; then
@@ -56,8 +57,12 @@ if curl -fsS http://127.0.0.1:8787/api/health >/dev/null 2>&1; then
 fi
 
 cd "$APP_DIR"
-BIND_HOST="${RECALL_HOST:-127.0.0.1}"
-setsid nohup env TMPDIR=/tmp/opencode "$PYTHON" -m uvicorn 00_main:app --host "$BIND_HOST" --port 8787 --workers 1 \
+# Keep Wi-Fi access opt-in. The local marker survives a sync-triggered restart;
+# an explicit RECALL_HOST always wins (including a loopback-only override).
+DEFAULT_HOST=127.0.0.1
+if [[ -f "$DATA_DIR/lan.enabled" ]]; then DEFAULT_HOST=0.0.0.0; fi
+BIND_HOST="${RECALL_HOST:-$DEFAULT_HOST}"
+setsid nohup env TMPDIR=/tmp/opencode "$PYTHON" -m uvicorn 00_main:app --no-proxy-headers --host "$BIND_HOST" --port 8787 --workers 1 \
   >>"$LOG_FILE" 2>&1 </dev/null &
 echo "$!" > "$PID_FILE"
 for _ in $(seq 1 60); do
