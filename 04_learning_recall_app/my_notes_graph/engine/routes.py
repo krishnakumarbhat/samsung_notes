@@ -9,7 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from . import auth, elo, flow_scheduler, games, graph, interleaving, network, quiz_factory, sync_bridge
+from . import auth, elo, flow_scheduler, games, graph, interleaving, network, quiz_factory, sync_bridge, today
 from . import background_question_factory as background_factory
 
 router = APIRouter()
@@ -81,6 +81,40 @@ class GameScoreRequest(BaseModel):
     duration_seconds: int = Field(default=0, ge=0, le=86400)
     detail: dict | None = None
     client_id: str | None = Field(default=None, max_length=120)
+
+
+class DayEntry(BaseModel):
+    """What the learner typed for one day; every field is optional."""
+
+    tasks: list[str] = Field(default_factory=list, max_length=3)
+    done: list[bool] = Field(default_factory=list, max_length=3)
+    puja: bool = False
+    exercise: bool = False
+    deep_work: bool = False
+    screens_off: bool = False
+    drill: bool = False
+    energy: int | None = Field(default=None, ge=1, le=10)
+    clarity: int | None = Field(default=None, ge=1, le=10)
+    pickups: int | None = Field(default=None, ge=0, le=2000)
+    social_minutes: int | None = Field(default=None, ge=0, le=1440)
+    note: str = Field(default="", max_length=500)
+    goals: str = Field(default="", max_length=500)
+
+
+class DaySave(BaseModel):
+    """One device's fields for a day, each with the time it was edited."""
+
+    day: str = Field(min_length=10, max_length=10)
+    entry: DayEntry
+    times: dict[str, float]
+
+
+class FocusBlock(BaseModel):
+    """One finished focus block; ``client_id`` makes a retry harmless."""
+
+    day: str = Field(min_length=10, max_length=10)
+    minutes: int = Field(ge=1, le=180)
+    client_id: str = Field(min_length=1, max_length=120)
 
 
 @router.get("/api/quiz/stats")
@@ -317,5 +351,32 @@ def game_score(body: GameScoreRequest) -> dict:
             duration_seconds=body.duration_seconds, detail=body.detail,
             client_id=body.client_id,
         )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.get("/api/today")
+def today_overview(day: str = Query(min_length=10, max_length=10)) -> dict:
+    """One day's plan and log with its week totals."""
+    try:
+        return today.overview(day)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.post("/api/today")
+def today_save(body: DaySave) -> dict:
+    """Merge a device's edits into the day, field by field."""
+    try:
+        return today.save_day(body.day, body.entry.model_dump(exclude_unset=True), body.times)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.post("/api/today/focus")
+def today_focus(body: FocusBlock) -> dict:
+    """Record one finished focus block exactly once."""
+    try:
+        return today.add_focus(body.day, body.minutes, body.client_id)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None

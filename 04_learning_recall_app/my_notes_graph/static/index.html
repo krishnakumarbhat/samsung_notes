@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <link rel="icon" href="/static/icon-192.png" sizes="192x192">
 <link rel="stylesheet" href="/static/vendor/tailwind.min.css">
-<link rel="stylesheet" href="/static/workstation.css?v=15">
+<link rel="stylesheet" href="/static/workstation.css?v=16">
 <link rel="stylesheet" href="/static/vendor/highlight.min.css">
 <!-- Local vendor assets only (CSP: self + inline; offline). KaTeX fonts resolve
      relative to /static/vendor/. Optional math rendering; app works without it. -->
@@ -20,10 +20,11 @@
 <script src="/static/vendor/katex.min.js" defer></script>
 <script src="/static/vendor/auto-render.min.js" defer></script>
 <script src="/static/vendor/highlight.min.js" defer></script>
-<script src="/static/workstation.js?v=15" defer></script>
-<script src="/static/flow.js?v=15" defer></script>
-<script src="/static/graph.js?v=15" defer></script>
-<script src="/static/games.js?v=15" defer></script>
+<script src="/static/workstation.js?v=16" defer></script>
+<script src="/static/flow.js?v=16" defer></script>
+<script src="/static/graph.js?v=16" defer></script>
+<script src="/static/games.js?v=16" defer></script>
+<script src="/static/today.js?v=16" defer></script>
 </head>
 <body>
 <header>
@@ -68,6 +69,7 @@
 
 <div id="main">
   <nav aria-label="Main">
+    <button data-p="today"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4m-7 8 2 2 4-4"/></svg>Today</button>
     <button data-p="bank"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/></svg>Bank</button>
     <button data-p="quiz" class="on"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.7 2.7L16 9.5"/></svg>Quiz</button>
     <button data-p="games"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="11" rx="4"/><path d="M8 10.5v4M6 12.5h4M15.5 11.5h.01M17.5 14h.01"/></svg>Games</button>
@@ -77,6 +79,11 @@
     <button data-p="history" class="navextra"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>History</button>
     <button id="navmore" type="button"><svg class="navicon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>More</button>
   </nav>
+
+  <!-- Today pane -->
+  <section id="p-today" class="pane" aria-label="Today: plan, focus and night log">
+    <div id="todaywrap"></div>
+  </section>
 
   <!-- Quiz / Exam pane -->
   <section id="p-quiz" class="pane on" aria-label="Quiz and exam mode">

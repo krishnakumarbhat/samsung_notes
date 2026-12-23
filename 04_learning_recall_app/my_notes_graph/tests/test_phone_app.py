@@ -28,6 +28,8 @@ class Host:
         self.answered: list[int] = []
         self.postponed: list[dict] = []
         self.paths: list[str] = []
+        self.day: dict = {"entry": {}, "times": {}}
+        self.focus: list[dict] = []
 
     def card(self, number: int) -> dict:
         """Return one bank question whose right answer is always option 0."""
@@ -63,6 +65,11 @@ class Host:
                  "members": [{"folder": "Maths/Algebra", "concept_id": f"Concept {n}"}]} for n in (1, 2, 3)]}
         if path == "/source/info":
             return {"pages": 9}
+        if path == "/api/today/focus":
+            self.focus.append(body)
+        if path == "/api/today" and body:
+            self.day["entry"] |= body["entry"]
+            self.day["times"] |= body["times"]
         return {}
 
     def handle(self, route) -> None:
@@ -78,6 +85,13 @@ class Host:
         elif url.path == "/source/page":
             assert parse_qs(url.query)["page"]
             route.fulfill(body=(ROOT / "static/icon-192.png").read_bytes(), content_type="image/png")
+        elif url.path == "/api/today" and route.request.method == "GET":
+            week = {"deep_minutes": 90, "puja": 1, "exercise": 0, "drill": 0, "screens_off": 0,
+                    "energy": 7.5, "clarity": None, "pickups": None, "social_minutes": None}
+            targets = {"deep_minutes": 900, "puja": 7, "exercise": 2, "screens_off": 7,
+                       "energy": 7, "pickups": 60, "social_minutes": 30}
+            route.fulfill(json={**self.day, "day": parse_qs(url.query)["day"][0], "due": 4,
+                                "week": week, "targets": targets})
         elif url.path.startswith("/api/") or url.path == "/source/info":
             route.fulfill(json=self.reply(url.path, json.loads(route.request.post_data or "{}")))
         else:
@@ -173,7 +187,7 @@ def test_question_and_navigation_fit_the_screen(phone, size) -> None:
     assert page.evaluate("document.documentElement.scrollWidth") <= size["width"]
     question = page.locator("#bankcard .qq").bounding_box()
     assert question["y"] + question["height"] < size["height"], "question starts below the fold"
-    for name in ("bank", "quiz", "games", "progress"):
+    for name in ("today", "bank", "quiz", "games", "progress"):
         box = page.locator(f"nav button[data-p={name}]").bounding_box()
         assert box["x"] >= 0 and box["x"] + box["width"] <= size["width"]
         assert box["y"] + box["height"] <= size["height"] and box["height"] >= 40
@@ -256,3 +270,65 @@ def test_tapping_a_dot_opens_details_and_practises_that_concept(phone) -> None:
     page.wait_for_timeout(500)
     asked = [path for path in host.paths if path.startswith("/api/quiz/queue")][-1]
     assert "concept_id=Concept%202" in asked and "folder=Maths%2FAlgebra" in asked
+
+
+def test_today_edits_made_offline_survive_a_reload_and_upload_later(phone) -> None:
+    page, host = phone
+    host.down = True
+    page.locator("nav button[data-p=today]").click()
+    page.get_by_label("Task 1", exact=True).fill("Finish the proof")
+    page.get_by_label("Pūjā").check()
+    page.reload()
+    assert page.get_by_label("Task 1", exact=True).input_value() == "Finish the proof"
+    assert host.day["entry"] == {}
+    host.down = False
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    page.locator("#todayweek table").wait_for()
+    assert host.day["entry"]["tasks"][0] == "Finish the proof" and host.day["entry"]["puja"]
+    assert "energy" not in host.day["entry"], "an untouched field must not overwrite another device"
+
+
+def test_today_shows_tasks_typed_on_the_laptop_without_losing_phone_ticks(phone) -> None:
+    page, host = phone
+    host.day = {"entry": {"tasks": ["From laptop", "", ""]}, "times": {"tasks": 4e9}}
+    page.locator("nav button[data-p=today]").click()
+    sync_api.expect(page.get_by_label("Task 1", exact=True)).to_have_value("From laptop")
+    page.get_by_label("Exercise").check()
+    page.wait_for_timeout(1600)
+    assert host.day["entry"]["exercise"] and host.day["entry"]["tasks"][0] == "From laptop"
+
+
+def test_adding_task_three_to_a_short_synced_list_uploads_only_text(phone) -> None:
+    page, host = phone
+    host.day = {"entry": {"tasks": ["From laptop"], "done": [True]}, "times": {"tasks": 1.0, "done": 1.0}}
+    page.locator("nav button[data-p=today]").click()
+    sync_api.expect(page.get_by_label("Task 1", exact=True)).to_have_value("From laptop")
+    page.get_by_label("Task 3", exact=True).fill("Read a paper")
+    page.get_by_label("Task 3 done").check()
+    page.wait_for_timeout(1600)
+    assert host.day["entry"]["tasks"] == ["From laptop", "", "Read a paper"]
+    assert host.day["entry"]["done"] == [True, False, True]
+
+
+def test_focus_timer_survives_closing_the_app_and_counts_one_block(phone) -> None:
+    page, host = phone
+    page.locator("nav button[data-p=today]").click()
+    page.locator("#focusbutton").click()
+    page.evaluate("""() => { const key = 'recall.today.timer', timer = JSON.parse(localStorage.getItem(key));
+        timer.start -= 51 * 60000; localStorage.setItem(key, JSON.stringify(timer)); }""")
+    page.reload()
+    page.wait_for_timeout(1800)
+    assert [block["minutes"] for block in host.focus] == [50]
+    assert page.locator("#focuslabel").inner_text() == "Break"
+
+
+@pytest.mark.parametrize("size", [PORTRAIT, LANDSCAPE], ids=["portrait", "landscape"])
+def test_today_fits_the_phone_without_sideways_scrolling(phone, size) -> None:
+    page, _host = phone
+    page.set_viewport_size(size)
+    page.locator("nav button[data-p=today]").click()
+    page.locator("#todayweek table").wait_for()
+    pane = page.locator("#p-today")
+    assert pane.evaluate("node => node.scrollWidth - node.clientWidth") <= 0
+    page.locator("#todayweek").scroll_into_view_if_needed()
+    assert page.locator("#todayweek").is_visible()

@@ -184,6 +184,19 @@ CREATE INDEX IF NOT EXISTS device_reservations_device_idx
     ON device_reservations(device_id, lease_until);
 CREATE INDEX IF NOT EXISTS device_reservations_until_idx
     ON device_reservations(lease_until);
+
+-- Today screen: one editable row per local day, and finished focus blocks.
+CREATE TABLE IF NOT EXISTS daily_log(
+    day TEXT PRIMARY KEY,
+    entry_json TEXT NOT NULL,
+    times_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS focus_sessions(
+    client_id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 180)
+);
+CREATE INDEX IF NOT EXISTS focus_sessions_day_idx ON focus_sessions(day);
 """
 
 UPSERTS = (

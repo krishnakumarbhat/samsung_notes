@@ -177,6 +177,24 @@ details[open] > .dayhead::before{transform:rotate(90deg)}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;padding:10px 16px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:50}
 .toast.show{opacity:1}
 
+/* Today screen */
+#todaywrap{max-width:1100px;margin:0 auto}
+#todaywrap h1{font-size:22px;margin:0}
+#todaystatus{color:var(--dim);font-size:12.5px;margin:2px 0 14px}
+.todaygrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;align-items:start}
+.todaycard{gap:10px;min-width:0}
+.todaycard h2{font-size:16px;margin:0}
+.todaytask,.todaycheck{display:flex;align-items:center;gap:10px;min-height:44px}
+.todaycard input[type=checkbox]{width:22px;height:22px;flex:none;accent-color:var(--accent)}
+.todaycard input[type=text],.todaycard input[type=number],.todaycard textarea{width:100%;min-width:0;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit}
+.todaycard input[aria-invalid=true]{border-color:var(--red)}
+.todayfields{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.todayfield span,.todaytext span,#focuslabel{display:block;color:var(--dim);font-size:13px;margin-bottom:4px}
+#focusclock{font-size:44px;font-variant-numeric:tabular-nums;line-height:1.1}
+#todayweek table{width:100%;border-collapse:collapse;font-size:14px}
+#todayweek th{color:var(--dim);font-weight:500;text-align:left}
+#todayweek th,#todayweek td{padding:7px 4px;border-bottom:1px solid var(--line)}
+#todayweek td:nth-child(n+2){white-space:nowrap}
 @media(max-width:900px){#rail{display:none}.grid2{grid-template-columns:1fr;grid-template-rows:auto;height:auto}.progress-panel{overflow:visible}.graphwrap{height:420px;flex:none}header{padding:12px 16px}.quiz-toolbar{flex-direction:column;align-items:stretch}.mode-pills{margin-left:0}}
 @media(prefers-reduced-motion:no-preference){
  .pane.on{animation:fadein .25s ease}
@@ -559,11 +577,11 @@ body.travel-mode .tagline::after{content:" · travel mode";color:var(--green)}
 /* portrait: tabs along the bottom, within thumb reach */
 @media (max-width:760px) and (min-height:521px),(max-width:559px){
   #main{flex-direction:column}
-  nav{order:2;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));overflow:visible;border-top:1px solid var(--line);border-bottom:0;padding-bottom:env(safe-area-inset-bottom)}
+  nav{order:2;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));overflow:visible;border-top:1px solid var(--line);border-bottom:0;padding-bottom:env(safe-area-inset-bottom)}
   .nav-more .navextra{order:-1}
-  .nav-more nav{grid-template-columns:repeat(15,minmax(0,1fr))}
+  .nav-more nav{grid-template-columns:repeat(18,minmax(0,1fr))}
   .nav-more nav button{grid-column:span 3}
-  .nav-more nav .navextra{grid-column:span 5}
+  .nav-more nav .navextra{grid-column:span 6}
   .grid2{gap:12px}
   .graphwrap{height:320px;min-height:0}
 }

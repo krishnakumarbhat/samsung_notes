@@ -58,10 +58,10 @@ def test_offline_bank_pages_through_the_cursor_without_touching_reviews() -> Non
 def test_shell_assets_are_versioned_for_atomic_service_worker_upgrade() -> None:
     html = read("index.html")
     worker = read("sw.js")
-    for asset in ("workstation.css", "workstation.js", "flow.js", "games.js"):
-        assert f"/static/{asset}?v=15" in html
-        assert f"/static/{asset}?v=15" in worker
-    assert "recall-v15" in worker
+    for asset in ("workstation.css", "workstation.js", "flow.js", "games.js", "today.js"):
+        assert f"/static/{asset}?v=16" in html
+        assert f"/static/{asset}?v=16" in worker
+    assert "recall-v16" in worker
 
 
 def test_offline_bank_does_not_reference_an_undeclared_seen_set() -> None:
@@ -73,7 +73,7 @@ def test_offline_bank_does_not_reference_an_undeclared_seen_set() -> None:
 
 def test_service_worker_leaves_bank_to_indexed_db_and_bumps_version() -> None:
     worker = read("sw.js")
-    assert "recall-v15" in worker
+    assert "recall-v16" in worker
     assert "catalog" not in worker.split("CACHEABLE_API")[1].split(";")[0]
     assert "quiz/(stats|queue" not in worker
     assert "offline_deck" not in worker.split("CACHEABLE_API")[1].split(";")[0]
