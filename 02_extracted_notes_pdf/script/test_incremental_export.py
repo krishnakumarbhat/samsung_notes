@@ -334,7 +334,7 @@ class IncrementalTests(unittest.TestCase):
                          "payload_bytes": 1000}}
         compile_calls, derive_calls = [], []
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             compile_calls.append((Path(source), Path(work)))
             work.mkdir(parents=True, exist_ok=True)
             raw = self._pdf(work / "page-delta-complete.pdf", "raw note")
@@ -396,7 +396,7 @@ class IncrementalTests(unittest.TestCase):
         def fake_inventory(work, only=None, **kwargs):
             return {uuid: dict(note)}
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             work.mkdir(parents=True, exist_ok=True)
             output = self._pdf(work / "page-delta-complete.pdf", "authoritative render")
             self._pdf(work / "page-delta-searchable.pdf", "bad cached render")
@@ -435,6 +435,146 @@ class IncrementalTests(unittest.TestCase):
         self.assertFalse(report["updated"][0]["derived_from_page_cache"])
         self.assertTrue(any("rejected cached searchable output" in warning
                             for warning in report["updated"][0]["warnings"]))
+
+    def _failing_exports(self, root: Path, note: dict, outcome):
+        """Return ``export(**options)`` for one made-up note; ``outcome`` replaces compile."""
+        uuid = note["uuid"]
+        payload = b"x" * note["payload_bytes"]
+
+        def fake_copy(args, timeout=180):
+            staged = root / "stage" / uuid
+            staged.mkdir(parents=True, exist_ok=True)
+            (staged / "note.note").write_bytes(payload)
+            return ""
+
+        def export(uuids=None, **options):
+            with patch.dict(os.environ, {"SN_EXPORT_WORK": str(root / "temp/export")}), \
+                 patch.multiple(ie, HIST=root / "hist", STATE=root / "state.sqlite",
+                                TRACKER=root / "none.sqlite", DEST=root / "stage",
+                                DERIVED=root / "compressed", PROJECT_ROOT=root), \
+                 patch.object(ie, "inventory", side_effect=lambda *a, **k: {uuid: dict(note)}), \
+                 patch.object(ie, "execute", side_effect=fake_copy), \
+                 patch.object(ie, "transport", return_value=[]), \
+                 patch("derive_corpus.guard"), \
+                 patch("page_delta.compile_note", side_effect=outcome):
+                code = ie.run(None, False, uuids, **options)
+            return code, json.loads((root / "hist/incremental_report.json").read_text())
+
+        return export
+
+    def _failing_note(self) -> dict:
+        return {"uuid": "c8860b15-10b6-5391-0000-0196be0869de", "title": "note",
+                "folder": "F", "modified": 1, "payload_bytes": 40}
+
+    def test_known_failure_is_skipped_until_note_tool_or_user_changes_it(self):
+        """Equal bytes and tools give the same verdict, so the work is not repeated."""
+        note, attempts = self._failing_note(), []
+
+        def refuse(source, work, **_kwargs):
+            attempts.append(note["modified"])
+            raise ValueError("page count differs")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            export = self._failing_exports(Path(tmp), note, refuse)
+            code, report = export()
+            self.assertEqual((code, len(attempts), len(report["failed"])), (2, 1, 1))
+
+            code, report = export()
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(code, 2)  # the note is still missing: never a success
+            self.assertEqual(report["failed"], [])
+            self.assertEqual([item["reason"] for item in report["skipped_failed"]],
+                             ["page count differs"])
+
+            export(retry_failed=True)
+            self.assertEqual(len(attempts), 2)
+            export([note["uuid"]])
+            self.assertEqual(len(attempts), 3)
+            with patch.object(ie, "tool_version", return_value="newer tool"):
+                export()
+                self.assertEqual(len(attempts), 4)
+                export()
+                self.assertEqual(len(attempts), 4)
+                note["modified"] = 2
+                export()
+                self.assertEqual(len(attempts), 5)
+
+    def test_machine_errors_and_partial_copies_are_never_remembered(self):
+        """A timeout, a lost connection or a short copy says nothing about the note."""
+        note, attempts = self._failing_note(), []
+        errors = [RuntimeError("connection lost"), TimeoutError("slow"), OSError("disk")]
+
+        def machine_error(source, work, **_kwargs):
+            attempts.append(1)
+            raise errors[len(attempts) - 1]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            export = self._failing_exports(Path(tmp), note, machine_error)
+            for expected in (1, 2, 3):
+                _code, report = export()
+                self.assertEqual(len(attempts), expected)
+                self.assertEqual(report["skipped_failed"], [])
+
+        def short_copy(source, work, **_kwargs):
+            attempts.append(1)
+            next(Path(source).iterdir()).write_bytes(b"short")
+            raise ValueError("damaged")
+
+        attempts.clear()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            export = self._failing_exports(Path(tmp), note, short_copy)
+            export()
+            _code, report = export()
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(report["skipped_failed"], [])
+
+    def test_wrapped_verdict_counts_by_its_root_cause(self):
+        """The page compiler wraps the renderer's error; the original one decides."""
+        from page_delta import PageDeltaError
+
+        def wrapped(cause):
+            error = PageDeltaError("page delta failed; full render failed")
+            error.__cause__ = cause
+            return error
+
+        self.assertTrue(ie._is_source_rejection(wrapped(ValueError("blank"))))
+        self.assertFalse(ie._is_source_rejection(wrapped(OSError("disk full"))))
+
+    def test_readonly_plan_accepts_a_state_without_the_failure_table(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            state_path = Path(tmp) / "state.sqlite"
+            with patch.multiple(ie, STATE=state_path, TRACKER=Path(tmp) / "none.sqlite"):
+                ie.open_state().close()
+                with sqlite3.connect(state_path) as connection:
+                    connection.execute("DROP TABLE failed_sources")
+                before = state_path.read_bytes()
+                state = ie.open_state(readonly=True)
+                try:
+                    note = self._failing_note()
+                    self.assertEqual(ie._split_known_failures(state, [note]), ([note], []))
+                finally:
+                    state.close()
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_unrepairable_dark_canvas_stops_before_ocr(self):
+        """The canvas verdict used to arrive only after every page was read."""
+        note, ocr = self._failing_note(), []
+
+        def compile_with_ocr(source, work, *, searchable_hook=None, before_ocr=None):
+            raw = self._pdf(Path(work) / "page-delta-complete.pdf", "raw note")
+            if before_ocr is not None:
+                before_ocr(raw)
+            ocr.append(raw.name)
+            return raw, 1, []
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            export = self._failing_exports(Path(tmp), note, compile_with_ocr)
+            with patch("derive_corpus.normalize_light_canvas",
+                       side_effect=ValueError("dark canvas remains")):
+                code, report = export()
+        self.assertEqual(ocr, [])
+        self.assertEqual(code, 2)
+        self.assertEqual(report["failed"][0]["reason"], "dark canvas remains")
 
     def test_inventory_filters_one_uuid_and_rejects_bad_filter(self):
         uuid = "c8860b15-10b6-5391-0000-0196be0869de"
@@ -598,7 +738,7 @@ class IncrementalTests(unittest.TestCase):
             full_calls.append(index)
             return dict(snapshots[index])
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             work.mkdir(parents=True, exist_ok=True)
             compiled.append(Path(work).name)
             return self._pdf(work / "page-delta-complete.pdf", "raw note"), 1, ["ok"]
@@ -655,7 +795,7 @@ class IncrementalTests(unittest.TestCase):
             full_calls.append(1)
             return dict(notes) if len(full_calls) > 1 else {first: notes[first]}
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             work.mkdir(parents=True, exist_ok=True)
             return self._pdf(work / "page-delta-complete.pdf", "raw note"), 1, ["ok"]
 
@@ -706,7 +846,7 @@ class IncrementalTests(unittest.TestCase):
                 current[uuid] = dict(edited)
             return {u: dict(note) for u, note in current.items()}
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             work.mkdir(parents=True, exist_ok=True)
             compiled.append(Path(work).name)
             return self._pdf(work / "page-delta-complete.pdf", "raw note"), 1, ["ok"]
@@ -755,7 +895,7 @@ class IncrementalTests(unittest.TestCase):
                 raise RuntimeError("VM unreachable")
             return {uuid: dict(note)}
 
-        def fake_compile(source, work, *, searchable_hook=None):
+        def fake_compile(source, work, *, searchable_hook=None, before_ocr=None):
             work.mkdir(parents=True, exist_ok=True)
             return self._pdf(work / "page-delta-complete.pdf", "raw note"), 1, ["ok"]
 

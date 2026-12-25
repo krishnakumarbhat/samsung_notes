@@ -252,6 +252,39 @@ class PageDeltaTests(unittest.TestCase):
         self.assertEqual(seen, [a])
 
 
+    def test_ocr_starts_only_after_the_whole_note_passed_its_checks(self) -> None:
+        """Neither a blank note nor a refused note may cost a single OCR call."""
+        a, b = _uuid(54), _uuid(55)
+        _write_source(self.source, {a: b"A", b: b"B"})
+        seen: list[str] = []
+
+        def hook(raw: Path, page_id: str, directory: Path) -> Path:
+            seen.append(page_id)
+            target = directory / f"searchable-{page_id}.pdf"
+            target.write_bytes(raw.read_bytes())
+            return target
+
+        with patch.object(pd, "_content_pages", side_effect=ValueError("blank")), \
+             patch.object(pd._ie(), "render", side_effect=ValueError("blank")):
+            with self.assertRaises(pd.PageDeltaError):
+                pd.compile_note(self.source, self.root / "work", searchable_hook=hook)
+        self.assertEqual(seen, [])
+
+        def refuse(joined: Path) -> None:
+            with pikepdf.open(joined) as pdf:
+                self.assertEqual(len(pdf.pages), 2)
+            raise pd.NoteRejected("dark canvas")
+
+        with patch.object(pd._ie(), "render") as full_render:
+            with self.assertRaisesRegex(pd.NoteRejected, "dark canvas"):
+                pd.compile_note(self.source, self.root / "work", searchable_hook=hook,
+                                before_ocr=refuse)
+            full_render.assert_not_called()
+        self.assertEqual(seen, [])
+
+        pd.compile_note(self.source, self.root / "work", searchable_hook=hook)
+        self.assertEqual(seen, [a, b])
+
     def test_full_raw_cache_does_not_disable_searchable_output(self) -> None:
         a = _uuid(52)
         _write_source(self.source, {a: b"A"})

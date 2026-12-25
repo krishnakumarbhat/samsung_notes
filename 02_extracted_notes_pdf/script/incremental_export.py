@@ -42,6 +42,21 @@ CANVAS_AUDIT = HIST / "pre_repair_canvas_audit.private.json"
 # authoritative VM inventory after each batch and fold new notes in, with a
 # hard cap so a continuously syncing guest cannot keep the exporter alive.
 SYNC_RECHECK_PASSES = 3
+FAILED_SOURCES_COLUMNS = """(
+    uuid TEXT PRIMARY KEY, modified INTEGER NOT NULL, payload_bytes INTEGER NOT NULL,
+    tool_version TEXT NOT NULL, failed_at TEXT NOT NULL, reason TEXT NOT NULL)"""
+# Every file and library that decides whether a note can be published. A change
+# in any of them makes an old recorded failure worthless, so it is tried again.
+VALIDATION_SOURCES = (
+    Path(__file__).resolve(),
+    PROJECT_ROOT / "02_extracted_notes_pdf/script/page_delta.py",
+    PROJECT_ROOT / "02_extracted_notes_pdf/script/pdf_template_recovery.py",
+    PROJECT_ROOT / "02_extracted_notes_pdf/script/pdf_color_normalize.py",
+    PROJECT_ROOT / "02_extracted_notes_pdf/script/pdf_compress.py",
+    PROJECT_ROOT / "03_rtx_compression_ocr/derive_corpus.py",
+    PROJECT_ROOT / "03_rtx_compression_ocr/paddle_ocr_pdf_batch.py",
+)
+VALIDATION_LIBRARIES = ("pikepdf", "PyMuPDF", "pypdfium2", "Pillow", "numpy")
 
 
 SAM_NOTES_ROOT = Path(os.environ.get("SAM_NOTES_ROOT", str(PROJECT_ROOT.parent / "sam_notes"))).expanduser()
@@ -533,11 +548,15 @@ def open_state(readonly: bool = False) -> sqlite3.Connection:
                 uuid TEXT PRIMARY KEY, modified INTEGER NOT NULL, title TEXT NOT NULL,
                 folder TEXT NOT NULL, visible_pages INTEGER NOT NULL,
                 checked_at TEXT NOT NULL, reason TEXT NOT NULL)""")
+            c.execute("CREATE TABLE failed_sources" + FAILED_SOURCES_COLUMNS)
             return c
         c = sqlite3.connect(STATE.resolve().as_uri() + "?mode=ro", uri=True)
         columns = {row[1] for row in c.execute("PRAGMA table_info(exports)")}
         if {"original_sha256", "derived_path", "derived_sha256",
                 "derived_chars", "derived_renderer"} <= columns:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='failed_sources'").fetchone():
+                # An older database: planning stays read-only with an empty stand-in.
+                c.execute("CREATE TEMP TABLE failed_sources" + FAILED_SOURCES_COLUMNS)
             return c
         c.close()
         # A schema migration needs write access; fall through once.
@@ -548,6 +567,7 @@ def open_state(readonly: bool = False) -> sqlite3.Connection:
         folder TEXT NOT NULL, visible_pages INTEGER NOT NULL,
         checked_at TEXT NOT NULL, reason TEXT NOT NULL
     )""")
+    c.execute("CREATE TABLE IF NOT EXISTS failed_sources" + FAILED_SOURCES_COLUMNS)
     columns = {row[1] for row in c.execute("PRAGMA table_info(exports)")}
     for name, kind in (("original_sha256", "TEXT"), ("derived_path", "TEXT"),
                        ("derived_sha256", "TEXT"), ("derived_chars", "INTEGER"),
@@ -862,6 +882,67 @@ def _verified_empty_records(state: sqlite3.Connection, live: dict) -> list[dict]
     return rows
 
 
+def tool_version() -> str:
+    """Fingerprint of the renderer, the validation code and its PDF libraries."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    parts = [STRUCTURE_REVISION]
+    for path in (CLI, *VALIDATION_SOURCES):
+        parts.append(digest(path) if path.is_file() else "missing")
+    for name in VALIDATION_LIBRARIES:
+        try:
+            parts.append(f"{name}={version(name)}")
+        except PackageNotFoundError:
+            parts.append(f"{name}=missing")
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+def _is_source_rejection(error: BaseException) -> bool:
+    """True when the note itself was refused, not the machine, network or disk.
+
+    Only such a verdict repeats for equal input. Timeouts, SSH, GPU and disk
+    errors stay unrecorded, so those notes are tried again in the next run.
+    """
+    from page_delta import PageDeltaError, UnsupportedMapping
+    from pdf_template_recovery import UnsupportedRecovery
+
+    while isinstance(error, PageDeltaError) and error.__cause__ is not None:
+        error = error.__cause__
+    return isinstance(error, (ValueError, UnsupportedMapping, UnsupportedRecovery))
+
+
+def _remember_failure(state: sqlite3.Connection, note: dict, staging: Path,
+                      reason: str) -> None:
+    """Record a refused note, but only when its complete payload was examined."""
+    staged = sum(path.stat().st_size for path in staging.rglob("*") if path.is_file())
+    if not staged or staged != note.get("payload_bytes"):
+        return
+    state.execute(
+        "INSERT OR REPLACE INTO failed_sources VALUES(?,?,?,?,?,?)",
+        (note["uuid"], note["modified"], staged, tool_version(),
+         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), reason))
+    state.commit()
+
+
+def _split_known_failures(state: sqlite3.Connection,
+                          planned: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Separate notes that already failed with the same bytes and the same tools."""
+    recorded = {row[0]: row[1:] for row in state.execute(
+        "SELECT uuid,modified,payload_bytes,tool_version,failed_at,reason FROM failed_sources")}
+    if not recorded:
+        return planned, []
+    tools = tool_version()
+    todo: list[dict] = []
+    known: list[dict] = []
+    for note in planned:
+        record = recorded.get(note["uuid"])
+        if record and record[:3] == (note["modified"], note.get("payload_bytes"), tools):
+            known.append({**note, "failed_at": record[3], "reason": record[4]})
+        else:
+            todo.append(note)
+    return todo, known
+
+
 def _clear_deferred_failure(report: dict, uuid: str) -> None:
     """Forget a transient 'source changed; deferred' failure after a later pass
     successfully publishes that UUID's current signature.
@@ -939,6 +1020,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
     note_work = work / u
     staging = DEST / u
     row = _stored_row(state, u)
+    judging = False  # True only while the note's own content is being examined
     try:
         # Content unchanged, only folder/title moved: reuse the real verified
         # output instead of re-rendering the note. A stale structure marker
@@ -990,17 +1072,36 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         note_work.mkdir(parents=True, exist_ok=False)
         remote = f"notes@127.0.0.1:{GUEST}/wdoc/{u}"
         execute(transport("scp") + ["-r", remote, str(DEST)], 600)
-        from page_delta import compile_note
+        from page_delta import NoteRejected, compile_note
         from derive_corpus import derive_file, page_ocr_hook, verify_pair
+
+        def check_canvas(rendered: Path) -> None:
+            """Refuse a note whose dark canvas cannot be repaired, before OCR."""
+            if embedded_pdfs(staging):
+                return
+            from derive_corpus import normalize_light_canvas
+            scratch = note_work / "canvas-check"
+            scratch.mkdir()
+            try:
+                normalize_light_canvas(rendered, scratch)
+            except ValueError as error:
+                raise NoteRejected(str(error)) from error
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+
         # Each note owns a fresh work directory so a searchable cache from a
         # previous note can never be picked up by the fallback.
+        judging = True
         output, pages, warnings = compile_note(staging, note_work,
-                                               searchable_hook=page_ocr_hook)
+                                               searchable_hook=page_ocr_hook,
+                                               before_ocr=check_canvas)
+        judging = False
         after = inventory(work, u, upload_helper=False).get(u)
         if after != before:
             raise RuntimeError("source changed during export; deferred, old PDF retained")
         cached = note_work / "page-delta-searchable.pdf"
         has_cache = cached.is_file() and not cached.is_symlink()
+        judging = True
         # A cached full searchable PDF already carries OCR. The fallback full
         # render does not, so derive must OCR only its textless pages.
         source_pdf = cached if has_cache else output
@@ -1033,6 +1134,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         target = target_for(note)
         ocr_requested = not has_cache
         result = derive_file(source_pdf, target=target, ocr=ocr_requested)
+        judging = False
         if result.get("status") not in ("searchable", "no_text"):
             raise RuntimeError(f"derive status {result.get('status')}")
         if ocr_requested and int(result.get("sparse_pages", 0)) > 0 \
@@ -1049,6 +1151,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         _record(state, note, target, sha, result.get("source_sha256"), derived_pages,
                 int(result.get("chars", 0)))
         state.execute("DELETE FROM empty_sources WHERE uuid=?", (u,))
+        state.execute("DELETE FROM failed_sources WHERE uuid=?", (u,))
         state.commit()
         # Authoritative success (before == after live inventory): archive every
         # other UUID alias; even a differing historical PDF is never deleted.
@@ -1075,6 +1178,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
                      time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                      "no ink records or embedded PDF"),
                 )
+                state.execute("DELETE FROM failed_sources WHERE uuid=?", (u,))
                 state.commit()
                 report["skipped_empty"].append({**note, "visible_pages": visible_pages})
                 report["verified_empty"].append({
@@ -1087,6 +1191,8 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
                 return "empty"
         report["failed"].append({**note, "reason": str(e)})
         print(f"FAILED {note['title']}: {str(e)[:300]}", flush=True)
+        if judging and _is_source_rejection(e):
+            _remember_failure(state, note, staging, str(e))
         return "failed"
     finally:
         # The raw payload and per-note render cache are scratch: drop both
@@ -1097,13 +1203,17 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
     return "ok"
 
 
-def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None) -> int:
+def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
+        *, retry_failed: bool = False) -> int:
     """Export every active note from the authoritative VM inventory.
 
     The inventory is re-read after each batch: notes that sync into the VM
     after export starts are folded into a bounded follow-up pass instead of
     being silently omitted. Local state is advisory; it can suppress a note
-    only through a verified, still-current empty-source record.
+    only through a verified, still-current empty-source record, or postpone one
+    that already failed with the same bytes and tools. Postponed notes are
+    listed as ``skipped_failed`` and keep the exit code at 2; ``retry_failed``
+    or naming a note in ``uuids`` tries them again.
     """
     if not dry_run:
         HIST.mkdir(exist_ok=True)
@@ -1127,7 +1237,9 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None) -> int
         with tmp_ctx as tmp:
             work = Path(tmp)
             report = {"active": 0, "planned": 0, "updated": [], "failed": [],
-                      "skipped_empty": [], "verified_empty": [], "dry_run": dry_run}
+                      "skipped_empty": [], "verified_empty": [], "skipped_failed": [],
+                      "dry_run": dry_run}
+            skipped_failed: dict[str, dict] = {}
             # Track the exact signature handled for each UUID: a note edited
             # or moved mid-run is a different record and must be reprocessed,
             # not silently treated as complete because its UUID was seen.
@@ -1156,6 +1268,15 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None) -> int
                 # A note deferred by --limit keeps its prior signature and can
                 # never be mistaken for a completed UUID.
                 full_plan = _plan_batch(state, batch, dry_run, uuids, None)
+                for note in full_plan:
+                    skipped_failed.pop(note["uuid"], None)
+                if not (retry_failed or uuids):
+                    full_plan, known = _split_known_failures(state, full_plan)
+                    skipped_failed.update((note["uuid"], note) for note in known)
+                    if known:
+                        print(f"Skipped {len(known)} note(s) that already failed with the "
+                              "same content and tools; use --retry-failed to try again",
+                              flush=True)
                 planned = full_plan[:limit] if limit else full_plan
                 deferred_by_limit = ({n["uuid"] for n in full_plan[limit:]}
                                      if limit else set())
@@ -1215,6 +1336,7 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None) -> int
             # outcomes; include them in the final parity report rather than
             # making the absence of an export indistinguishable from omission.
             report["verified_empty"] = _verified_empty_records(state, live)
+            report["skipped_failed"] = [note for u, note in skipped_failed.items() if u in live]
             if not dry_run:
                 _write_live_snapshot(live)
             if uuids:
@@ -1233,10 +1355,12 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None) -> int
             state.close()
             print(
                 f"Updated={len(report['updated'])} verified_empty={len(report['verified_empty'])} "
-                f"failed={len(report['failed'])} pending_sync={len(pending_sync)}",
+                f"failed={len(report['failed'])} "
+                f"skipped_failed={len(report['skipped_failed'])} pending_sync={len(pending_sync)}",
                 flush=True,
             )
-            return 2 if (report["failed"] or pending_sync or recheck_failed) else 0
+            return 2 if (report["failed"] or report["skipped_failed"]
+                         or pending_sync or recheck_failed) else 0
 
 
 def text_chars(path: Path) -> int:
@@ -1523,6 +1647,8 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int)
     ap.add_argument("--uuid", action="append", dest="uuids",
                     help="only export this changed/new note UUID; repeatable for samples")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="also try notes that already failed with the same content and tools")
     ap.add_argument("--postprocess", action="store_true",
                     help="audit canonical compressed outputs only; legacy rows stay pending")
     ap.add_argument("--manifest", action="store_true",
@@ -1543,4 +1669,5 @@ if __name__ == "__main__":
         raise SystemExit(2 if manifest["invalid_pdfs"] else 0)
     if args.mirror:
         raise SystemExit(0 if refresh_mirror() else 1)
-    raise SystemExit(run(args.limit, args.dry_run, args.uuids))
+    raise SystemExit(run(args.limit, args.dry_run, args.uuids,
+                         retry_failed=args.retry_failed))

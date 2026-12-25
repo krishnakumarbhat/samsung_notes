@@ -74,7 +74,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 SearchableHook = Callable[[Path, str, Path], Path | None]
 
 __all__ = ["compile_note", "prune_cache", "PageDeltaError", "UnsupportedMapping",
-           "SearchableHook"]
+           "NoteRejected", "SearchableHook"]
 
 
 class PageDeltaError(RuntimeError):
@@ -83,6 +83,10 @@ class PageDeltaError(RuntimeError):
 
 class UnsupportedMapping(PageDeltaError):
     """The source cannot be mapped to authoritative visible page UUIDs."""
+
+
+class NoteRejected(ValueError):
+    """The ``before_ocr`` check refused the note; a full render cannot help."""
 
 
 def _ie():
@@ -906,12 +910,16 @@ def compile_note(
     work: Path,
     *,
     searchable_hook: SearchableHook | None = None,
+    before_ocr: Callable[[Path], None] | None = None,
 ) -> tuple[Path, int, list[str]]:
     """Compile a note through the page cache, falling back safely.
 
     Returns ``(original_pdf, page_count, warnings)`` and is interface-compatible
     with ``incremental_export.render``.  ``searchable_hook`` is optional and is
     called once per cache miss as ``hook(page_pdf, page_uuid, work) -> Path``.
+    All pages are drawn, joined and checked before the first hook call, because
+    OCR is by far the slowest step. ``before_ocr`` receives the joined PDF and
+    may raise ``NoteRejected`` to stop there without a fallback render.
     """
     source, work = Path(source), Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -957,6 +965,9 @@ def compile_note(
         note_key = _sha256_bytes(
             ("\0".join(page_ids) + "|" + dependencies + "|" + renderer).encode("utf-8")
         )
+        inked = [i + 1 for i, item in enumerate(page_info) if int(item.get("strokes", 0))]
+        output = work / "page-delta-complete.pdf"
+        drawn: list[tuple[str, str, Path, dict | None]] = []
         page_paths: list[Path] = []
         searchable_paths: list[Path | None] = []
         entries: list[dict] = []
@@ -980,6 +991,15 @@ def compile_note(
                 if cached is None:
                     rendered = work / f"page-delta-{index:06d}.pdf"
                     _render_page_pdf(archive, index, page_id, rendered, warnings)
+                    drawn.append((page_id, key, rendered, None))
+                else:
+                    drawn.append((page_id, key, *cached))
+            _splice_pages([item[2] for item in drawn], output, inked)
+            if before_ocr is not None:
+                before_ocr(output)
+            for page_id, key, pdf, cached_meta in drawn:
+                if cached_meta is None:
+                    rendered = pdf
                     meta = _store_cached_page(
                         key, page_id, rendered, budget, warnings, None, work
                     )
@@ -992,7 +1012,7 @@ def compile_note(
                          "searchable": bool(meta and meta.get("searchable"))}
                     )
                 else:
-                    pdf, meta = cached
+                    meta = cached_meta
                     searchable_paths.append(_searchable_cached_page(
                         key, page_id, pdf, meta, searchable_hook, work, budget, warnings))
                     page_paths.append(pdf)
@@ -1001,9 +1021,6 @@ def compile_note(
                          "size": meta["size"],
                          "searchable": bool(meta.get("searchable"))}
                     )
-        inked = [i + 1 for i, item in enumerate(page_info) if int(item.get("strokes", 0))]
-        output = work / "page-delta-complete.pdf"
-        _splice_pages(page_paths, output, inked)
         if searchable_hook is not None and all(searchable_paths):
             derived = work / "page-delta-searchable.pdf"
             _splice_pages([Path(p) for p in searchable_paths if p is not None], derived, inked)
@@ -1034,5 +1051,7 @@ def compile_note(
             f"/{len(page_paths)} cached pages"
         )
         return output, len(page_paths), warnings
+    except NoteRejected:
+        raise
     except Exception as exc:
         return _fallback(source, work, warnings, f"{type(exc).__name__}: {exc}")
