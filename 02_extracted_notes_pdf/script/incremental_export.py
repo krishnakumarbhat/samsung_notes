@@ -45,6 +45,14 @@ SYNC_RECHECK_PASSES = 3
 FAILED_SOURCES_COLUMNS = """(
     uuid TEXT PRIMARY KEY, modified INTEGER NOT NULL, payload_bytes INTEGER NOT NULL,
     tool_version TEXT NOT NULL, failed_at TEXT NOT NULL, reason TEXT NOT NULL)"""
+# One row per PDF content that passed the full check. The key is the hash of the
+# bytes, so a changed or damaged file can never match an earlier result.
+CHECKED_OUTPUTS_COLUMNS = """(
+    sha256 TEXT PRIMARY KEY, pages INTEGER NOT NULL, checker TEXT NOT NULL,
+    checked_at TEXT NOT NULL)"""
+LATER_TABLES = {"failed_sources": FAILED_SOURCES_COLUMNS,
+                "checked_outputs": CHECKED_OUTPUTS_COLUMNS}
+PDF_CHECK_REVISION = "pdf-check-v1"  # bump when ``_verified_pdf`` gets stricter
 # Every file and library that decides whether a note can be published. A change
 # in any of them makes an old recorded failure worthless, so it is tried again.
 VALIDATION_SOURCES = (
@@ -297,6 +305,71 @@ def _verified_pdf(path: str, identity: tuple[int, ...]) -> int:
     return n
 
 
+def _file_identity(path: Path) -> tuple[int, ...]:
+    """Include change time so equal-sized rewrites invalidate validation."""
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=1024)
+def _digest_once(path: str, identity: tuple[int, ...]) -> str:
+    """Hash an unchanged file object only once per process."""
+    sha = digest(Path(path))
+    if _file_identity(Path(path)) != identity:
+        raise ValueError("PDF changed while it was hashed")
+    return sha
+
+
+def content_sha(path: Path) -> str:
+    """SHA-256 of the present bytes; repeated only after the file changed."""
+    path = Path(path).resolve()
+    return _digest_once(str(path), _file_identity(path))
+
+
+@lru_cache(maxsize=1)
+def _checker() -> str:
+    """Identify the full check; an updated PDF library checks everything again."""
+    import pikepdf
+    return f"{PDF_CHECK_REVISION}:{pikepdf.__version__}:{pikepdf.__libqpdf_version__}"
+
+
+def _remember_check(state: sqlite3.Connection, sha: str, pages: int) -> None:
+    """Store a passed full check; a read-only dry run simply keeps nothing."""
+    try:
+        state.execute("INSERT OR REPLACE INTO checked_outputs VALUES(?,?,?,?)",
+                      (sha, pages, _checker(),
+                       time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    except sqlite3.OperationalError as error:
+        if "readonly" not in str(error):
+            raise
+
+
+def checked_pages(path: Path, state: sqlite3.Connection) -> int:
+    """Page count of a valid PDF; the full check runs once per file content.
+
+    The bytes are always hashed, which is far cheaper than decoding every
+    image. Only a passed check is stored, so a bad file fails every time.
+    """
+    sha = content_sha(path)
+    row = state.execute("SELECT pages FROM checked_outputs WHERE sha256=? AND checker=?",
+                        (sha, _checker())).fetchone()
+    if row:
+        return int(row[0])
+    pages = verify(path)
+    if content_sha(path) != sha:
+        raise ValueError("PDF changed during validation")
+    _remember_check(state, sha, pages)
+    return pages
+
+
+def forget_checks() -> None:
+    """Drop all stored results, so the next stage checks every PDF in full."""
+    state = open_state()
+    state.execute("DELETE FROM checked_outputs")
+    state.commit()
+    state.close()
+
+
 def verify(path: Path, expected: int | None = None) -> int:
     """Fully validate each unchanged PDF once; never reuse checks after a write.
 
@@ -305,15 +378,9 @@ def verify(path: Path, expected: int | None = None) -> int:
     second stat rejects a file replaced or modified while it was being checked.
     """
     path = Path(path).resolve()
-
-    def identity() -> tuple[int, ...]:
-        """Include change time so equal-sized rewrites invalidate validation."""
-        info = path.stat()
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-    before = identity()
+    before = _file_identity(path)
     n = _verified_pdf(str(path), before)
-    if identity() != before:
+    if _file_identity(path) != before:
         _verified_pdf.cache_clear()
         raise ValueError("PDF changed during validation")
     if expected is not None and n != expected:
@@ -548,15 +615,17 @@ def open_state(readonly: bool = False) -> sqlite3.Connection:
                 uuid TEXT PRIMARY KEY, modified INTEGER NOT NULL, title TEXT NOT NULL,
                 folder TEXT NOT NULL, visible_pages INTEGER NOT NULL,
                 checked_at TEXT NOT NULL, reason TEXT NOT NULL)""")
-            c.execute("CREATE TABLE failed_sources" + FAILED_SOURCES_COLUMNS)
+            for name, columns in LATER_TABLES.items():
+                c.execute(f"CREATE TABLE {name}{columns}")
             return c
         c = sqlite3.connect(STATE.resolve().as_uri() + "?mode=ro", uri=True)
         columns = {row[1] for row in c.execute("PRAGMA table_info(exports)")}
         if {"original_sha256", "derived_path", "derived_sha256",
                 "derived_chars", "derived_renderer"} <= columns:
-            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='failed_sources'").fetchone():
+            tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master")}
+            for name in LATER_TABLES.keys() - tables:
                 # An older database: planning stays read-only with an empty stand-in.
-                c.execute("CREATE TEMP TABLE failed_sources" + FAILED_SOURCES_COLUMNS)
+                c.execute(f"CREATE TEMP TABLE {name}{LATER_TABLES[name]}")
             return c
         c.close()
         # A schema migration needs write access; fall through once.
@@ -567,7 +636,8 @@ def open_state(readonly: bool = False) -> sqlite3.Connection:
         folder TEXT NOT NULL, visible_pages INTEGER NOT NULL,
         checked_at TEXT NOT NULL, reason TEXT NOT NULL
     )""")
-    c.execute("CREATE TABLE IF NOT EXISTS failed_sources" + FAILED_SOURCES_COLUMNS)
+    for name, definition in LATER_TABLES.items():
+        c.execute(f"CREATE TABLE IF NOT EXISTS {name}{definition}")
     columns = {row[1] for row in c.execute("PRAGMA table_info(exports)")}
     for name, kind in (("original_sha256", "TEXT"), ("derived_path", "TEXT"),
                        ("derived_sha256", "TEXT"), ("derived_chars", "INTEGER"),
@@ -597,15 +667,23 @@ def _under(path: Path, root: Path) -> bool:
         return False
 
 
-def output_valid(path: Path | str | None, expected: int | None = None) -> bool:
-    """A canonical output is a real PDF, never a symlink or a broken link."""
+def output_valid(path: Path | str | None, expected: int | None = None,
+                 state: sqlite3.Connection | None = None) -> bool:
+    """A canonical output is a real PDF, never a symlink or a broken link.
+
+    With ``state`` a file whose exact bytes already passed is not decoded again.
+    """
     if not path:
         return False
     candidate = Path(path)
     if candidate.is_symlink() or not candidate.is_file():
         return False
     try:
-        verify(candidate, expected)
+        if state is None:
+            verify(candidate, expected)
+        else:
+            pages = checked_pages(candidate, state)
+            return expected is None or pages == expected
     except Exception:
         return False
     return True
@@ -660,7 +738,8 @@ def _stored_row(state: sqlite3.Connection, uuid: str) -> dict | None:
     return dict(zip(keys, row))
 
 
-def existing_output(row: dict | None, uuid: str) -> Path | None:
+def existing_output(row: dict | None, uuid: str,
+                    state: sqlite3.Connection | None = None) -> Path | None:
     """First verified local standalone output for a UUID (never a symlink).
 
     When the row records a derived digest, a structurally valid but different
@@ -680,24 +759,25 @@ def existing_output(row: dict | None, uuid: str) -> Path | None:
             path = Path(candidate)
             if path.is_symlink() or not _under(path, DERIVED):
                 continue
-            if not output_valid(path):
+            if not output_valid(path, state=state):
                 continue
             expected = digests.get(str(path.resolve()))
-            if expected and digest(path) != expected:
+            if expected and content_sha(path) != expected:
                 continue
             return path
     if DERIVED.is_dir():
         for path in sorted(DERIVED.rglob(f"*__{uuid}.pdf")):
-            if not path.name.endswith(f"__{uuid}.pdf") or not output_valid(path):
+            if not path.name.endswith(f"__{uuid}.pdf") or not output_valid(path, state=state):
                 continue
             expected = digests.get(str(path.resolve()))
-            if expected and digest(path) != expected:
+            if expected and content_sha(path) != expected:
                 continue
             return path
     return None
 
 
-def needs_export(row: dict | None, note: dict) -> bool:
+def needs_export(row: dict | None, note: dict,
+                 state: sqlite3.Connection | None = None) -> bool:
     """New, changed, stale-structure, or absent/corrupt output always re-plans."""
     if row is None:
         return True
@@ -708,7 +788,7 @@ def needs_export(row: dict | None, note: dict) -> bool:
         # Older derivations may have dropped links/outline; only a fresh export
         # from the source can restore them, so re-plan once.
         return True
-    return existing_output(row, note["uuid"]) is None
+    return existing_output(row, note["uuid"], state) is None
 
 
 def known_uuid_path(path: Path | str | None, uuid: str) -> bool:
@@ -979,9 +1059,10 @@ def _plan_batch(state: sqlite3.Connection, live: dict, dry_run: bool,
             continue
         if empty and not dry_run:
             state.execute("DELETE FROM empty_sources WHERE uuid=?", (u,))
-        if not needs_export(_stored_row(state, u), note):
+        if not needs_export(_stored_row(state, u), note, state):
             continue
         planned.append(note)
+    state.commit()  # keep the finished checks even if the run is stopped later
 
     def priority(note: dict) -> tuple[bool, int, str]:
         """Prioritize visible missing notes without expensive PDF rechecks.
@@ -1027,7 +1108,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         # always forces a fresh source export.
         if (row and row["modified"] == note["modified"]
                 and row.get("derived_renderer") == STRUCTURE_REVISION):
-            reusable = existing_output(row, u)
+            reusable = existing_output(row, u, state)
             if reusable:
                 target = target_for(note)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1041,8 +1122,8 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
                         if previous is not None and not (target.exists() or target.is_symlink()):
                             os.replace(previous, target)
                         raise
-                pages = verify(target)
-                sha = digest(target)
+                pages = checked_pages(target, state)
+                sha = content_sha(target)
                 chars = row.get("derived_chars") or text_chars(target)
                 source_sha = row.get("original_sha256") or row.get("sha256")
                 _record(state, note, target, sha, source_sha, pages, chars)
@@ -1148,6 +1229,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         sha = digest(target)
         if sha != result.get("sha256"):
             raise ValueError("derived digest changed before publication")
+        _remember_check(state, sha, derived_pages)
         _record(state, note, target, sha, result.get("source_sha256"), derived_pages,
                 int(result.get("chars", 0)))
         state.execute("DELETE FROM empty_sources WHERE uuid=?", (u,))
@@ -1405,8 +1487,8 @@ def postprocess(report_path: Path | None = None) -> int:
         source = Path(path) if path else None
         if source and _under(source, DERIVED):
             # Already the final compressed output: record/verify it, never OCR.
-            if output_valid(source, row["pages"]):
-                sha = digest(source)
+            if output_valid(source, row["pages"], state):
+                sha = content_sha(source)
                 chars = row["derived_chars"] if row["derived_chars"] is not None else text_chars(source)
                 state.execute(
                     "UPDATE exports SET derived_path=?,derived_sha256=?,derived_chars=? WHERE uuid=?",
@@ -1450,7 +1532,7 @@ def build_manifest() -> dict:
         data = dict(zip(columns, row))
         q = Path(data["path"]) if data.get("path") else None
         # An external path must never be inspected or reported as valid.
-        ok = bool(q) and _under(q, DERIVED) and output_valid(q, data.get("pages"))
+        ok = bool(q) and _under(q, DERIVED) and output_valid(q, data.get("pages"), state)
         if ok:
             total += q.stat().st_size
         items.append({"uuid": data["uuid"], "title": data["title"], "folder": data["folder"],
@@ -1460,6 +1542,7 @@ def build_manifest() -> dict:
                       "renderer": data.get("renderer"), "pages": data.get("pages"),
                       "ocr": data.get("ocr", 0), "chars": data.get("derived_chars"),
                       "valid": ok})
+    state.commit()
     state.close()
     valid = sum(1 for item in items if item["valid"])
     manifest = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1649,6 +1732,8 @@ if __name__ == "__main__":
                     help="only export this changed/new note UUID; repeatable for samples")
     ap.add_argument("--retry-failed", action="store_true",
                     help="also try notes that already failed with the same content and tools")
+    ap.add_argument("--full-check", action="store_true",
+                    help="forget stored PDF checks first and decode every PDF again")
     ap.add_argument("--postprocess", action="store_true",
                     help="audit canonical compressed outputs only; legacy rows stay pending")
     ap.add_argument("--manifest", action="store_true",
@@ -1660,6 +1745,10 @@ if __name__ == "__main__":
     ap.add_argument("--apply", action="store_true",
                     help="with --repair: perform the re-point/prune instead of a dry run")
     args = ap.parse_args()
+    if args.full_check:
+        if args.dry_run:
+            ap.error("--full-check changes the state database; use it without --dry-run")
+        forget_checks()
     if args.repair:
         raise SystemExit(repair(args.apply))
     if args.postprocess:

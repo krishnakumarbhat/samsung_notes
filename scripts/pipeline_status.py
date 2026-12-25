@@ -81,7 +81,8 @@ def collect(root: Path) -> tuple[list[str], bool]:
     free = shutil.disk_usage(root).free
     ready = free >= FREE_FLOOR
     report = read_json(history / "incremental_report.json")
-    failed = report.get("failed", [])
+    skipped = report.get("skipped_failed", [])
+    failed = report.get("failed", []) + skipped
     classes = Counter(failure_class(str(item.get("reason", ""))) for item in failed)
     pdfs = [path for path in (root / NOTES).rglob("*.pdf") if path.is_file()]
     size = sum(path.stat().st_size for path in pdfs)
@@ -93,7 +94,7 @@ def collect(root: Path) -> tuple[list[str], bool]:
         f"vm      disk image {disk_text}",
         f"export  last {report.get('generated_at', 'never')}: active={report.get('active', 0)} "
         f"planned={report.get('planned', 0)} updated={len(report.get('updated', []))} "
-        f"failed={len(failed)}",
+        f"failed={len(failed)} (skipped as known: {len(skipped)})",
         "failed  " + (", ".join(f"{name}={n}" for name, n in sorted(classes.items())) or "none"),
         f"ocr     pages read and then thrown away in the last run: "
         f"{wasted_ocr_pages(history / 'incremental.log')}",

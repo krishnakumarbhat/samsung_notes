@@ -26,6 +26,7 @@ def fixture_workspace(tmp_path: Path) -> Path:
         "updated": [{"title": "Secret title"}],
         "failed": [{"title": "Secret title",
                     "reason": "manifest has 47 pages but CLI sees 48 visible pages"}],
+        "skipped_failed": [{"title": "Secret title", "reason": "dark canvas remains"}],
     }))
     (history / "incremental.log").write_text(
         "Active=3 changed/new/missing=1\nEXPORT old\np 1: inserted 9 text regions\nFAILED old: x\n"
@@ -60,6 +61,8 @@ def test_ready_report_is_short_and_private(workspace, monkeypatch, capsys):
     assert len(output.splitlines()) < 30
     assert "Secret" not in output
     assert "page count differs=1" in output
+    assert "failed=2 (skipped as known: 1)" in output
+    assert "dark canvas=1" in output
     assert "thrown away in the last run: 2" in output
     assert "rows=1 known_empty=None" in output
     assert "1 files" in output

@@ -47,7 +47,7 @@ class IncrementalTests(unittest.TestCase):
             try:
                 with patch.object(
                     ie, "existing_output",
-                    side_effect=lambda _row, uuid: root / f"{uuid}.pdf",
+                    side_effect=lambda _row, uuid, _state: root / f"{uuid}.pdf",
                 ):
                     planned = ie._plan_batch(state, live, False, None, None)
                 self.assertEqual([item["uuid"] for item in planned], [changed_uuid])
@@ -628,6 +628,80 @@ class IncrementalTests(unittest.TestCase):
                         (uuid,)).fetchone()
             self.assertEqual(row[0], str(final))
             self.assertEqual(row[1], hashlib.sha256(final.read_bytes()).hexdigest())
+
+    def _checked_tree(self, root: Path) -> tuple[Path, dict]:
+        """One recorded made-up PDF, plus the module paths that point to it."""
+        uuid = "c8860b15-10b6-5391-0000-0196be0869de"
+        final = self._pdf(root / f"compressed/F/note__{uuid}.pdf", "final text")
+        (root / "notes").mkdir()
+        paths = {"STATE": root / "state.sqlite", "TRACKER": root / "none.sqlite",
+                 "HIST": root, "DERIVED": root / "compressed", "ROOT": root,
+                 "PROJECT_ROOT": root}
+        with patch.multiple(ie, **paths):
+            state = ie.open_state()
+            note = {"uuid": uuid, "modified": 1, "title": "note", "folder": "F"}
+            ie._record(state, note, final, ie.digest(final), "source", 1, 10)
+            state.close()
+        return final, paths
+
+    def _stage(self, stage):
+        """Run a stage like a new process and return (result, number of full checks)."""
+        ie._verified_pdf.cache_clear()
+        with patch.object(ie, "verify", wraps=ie.verify) as full:
+            result = stage()
+        return result, full.call_count
+
+    def test_unchanged_pdf_is_fully_checked_once_for_all_stages(self):
+        note = {"uuid": "c8860b15-10b6-5391-0000-0196be0869de", "modified": 1,
+                "title": "note", "folder": "F"}
+
+        def plan():
+            state = ie.open_state()
+            try:
+                return ie._plan_batch(state, {note["uuid"]: note}, False, None, None)
+            finally:
+                state.close()
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            final, paths = self._checked_tree(Path(tmp))
+            with patch.multiple(ie, **paths):
+                self.assertEqual(self._stage(plan), ([], 1))
+                self.assertEqual(self._stage(ie.postprocess), (0, 0))
+                manifest, checks = self._stage(ie.build_manifest)
+                self.assertEqual((manifest["exported"], checks), (1, 0))
+                os.utime(final)  # a new time stamp alone is not a new file
+                self.assertEqual(self._stage(ie.postprocess), (0, 0))
+                ie.forget_checks()
+                self.assertEqual(self._stage(ie.postprocess), (0, 1))
+
+    def test_damage_is_caught_after_a_stored_check_even_with_equal_size_and_time(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            final, paths = self._checked_tree(Path(tmp))
+            with patch.multiple(ie, **paths):
+                self.assertEqual(self._stage(ie.build_manifest)[1], 1)
+                self.assertEqual(self._stage(ie.build_manifest)[1], 0)
+                before = final.stat()
+                payload = final.read_bytes()
+                final.write_bytes(b"xxxxx" + payload[5:])
+                os.utime(final, ns=(before.st_atime_ns, before.st_mtime_ns))
+                for _repeat in range(2):  # a failed check is never stored
+                    manifest, checks = self._stage(ie.build_manifest)
+                    self.assertEqual((manifest["exported"], checks), (0, 1))
+
+    def test_stored_check_still_enforces_the_recorded_page_count(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            final, paths = self._checked_tree(Path(tmp))
+            with patch.multiple(ie, **paths):
+                state = ie.open_state()
+                try:
+                    self.assertTrue(ie.output_valid(final, 1, state))
+                    self.assertFalse(ie.output_valid(final, 2, state))
+                    with patch.object(ie, "_checker", return_value="newer library"), \
+                         patch.object(ie, "verify", return_value=1) as full:
+                        self.assertTrue(ie.output_valid(final, 1, state))
+                        full.assert_called_once()
+                finally:
+                    state.close()
 
     def test_repair_repoints_and_prunes_only_validated_duplicates(self):
         import hashlib
