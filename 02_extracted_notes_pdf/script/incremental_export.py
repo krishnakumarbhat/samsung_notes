@@ -280,10 +280,11 @@ def offline_inventory(source: Path, uuid: str | None = None) -> dict:
     database = Path(source).resolve() / "Storage.sqlite"
     if not database.is_file():
         raise ValueError("offline source has no Storage.sqlite")
-    journal = database.with_name("Storage.sqlite-wal")
-    if journal.is_file() and journal.stat().st_size:
-        raise ValueError("offline source has unsaved changes (Storage.sqlite-wal is not "
-                         "empty); shut the VM down cleanly and extract it again")
+    for name in ("Storage.sqlite-wal", "Storage.sqlite-journal"):
+        journal = database.with_name(name)
+        if journal.is_file() and journal.stat().st_size:
+            raise ValueError(f"offline source has unsaved changes ({name} is not empty); "
+                             "shut the VM down cleanly and extract it again")
     connection = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
         folders = {row[0]: (row[1], row[2]) for row in connection.execute(
@@ -320,7 +321,7 @@ def _stage_offline(source: Path, uuid: str, staging: Path) -> None:
     payload = Path(source).resolve() / "wdoc" / uuid
     if not payload.is_dir():
         raise RuntimeError("note is not in the offline source; extract its wdoc folder first")
-    if any(path.is_symlink() for path in (payload, *payload.rglob("*"))):
+    if any(path.is_symlink() for path in (payload.parent, payload, *payload.rglob("*"))):
         raise RuntimeError("offline source contains a symbolic link; refused")
     shutil.copytree(payload, staging, dirs_exist_ok=True)
 

@@ -636,6 +636,24 @@ class IncrementalTests(unittest.TestCase):
                         ie._stage_offline(source, bad, staging)
                     self.assertFalse(staging.exists())
 
+    def test_offline_inventory_refuses_a_leftover_rollback_journal(self):
+        """Immutable mode ignores a hot journal, so the rows could be half written."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            source, _ids = self._offline_source(Path(tmp) / "home")
+            (source / "Storage.sqlite-journal").write_bytes(b"pending")
+            with self.assertRaisesRegex(ValueError, "unsaved changes"):
+                ie.offline_inventory(source)
+
+    def test_offline_copy_refuses_a_linked_notes_folder(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source, ids = self._offline_source(root / "home")
+            (source / "wdoc").rename(root / "elsewhere")
+            (source / "wdoc").symlink_to(root / "elsewhere", target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                ie._stage_offline(source, ids[0], root / "staging")
+            self.assertFalse((root / "staging").exists())
+
     def test_offline_export_copies_the_note_and_never_contacts_the_vm(self):
         staged = []
 
