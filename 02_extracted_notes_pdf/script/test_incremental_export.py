@@ -576,6 +576,97 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(report["failed"][0]["reason"], "dark canvas remains")
 
+    def _offline_source(self, home: Path) -> tuple[Path, list[str]]:
+        """Made-up copy of the app folder: nested folders, a root note, a deleted note."""
+        source = home / Path(ie.GUEST).relative_to("C:/Users/notes")
+        ids = [f"c8860b15-10b6-5391-0000-0196be0869d{index}" for index in range(3)]
+        for index, uuid in enumerate(ids):
+            (source / "wdoc" / uuid / "media").mkdir(parents=True)
+            (source / "wdoc" / uuid / "note.note").write_bytes(b"n" * (10 + index))
+            (source / "wdoc" / uuid / "media/a.dat").write_bytes(b"m" * 5)
+        with sqlite3.connect(source / "Storage.sqlite") as connection:
+            connection.execute("CREATE TABLE CategoryTreeDB(UUID,ParentUUID,DisplayName,IsDeleted)")
+            connection.executemany("INSERT INTO CategoryTreeDB VALUES(?,?,?,?)", [
+                ("top", None, "Folders", 0), ("a", "top", "Outer", 0), ("b", "a", "Inner", 0)])
+            connection.execute(
+                "CREATE TABLE NoteDB(UUID,Title,CategoryUUID,LastModifiedAt,DeletedStatus)")
+            connection.executemany("INSERT INTO NoteDB VALUES(?,?,?,?,?)", [
+                (ids[0], "First", "b", 5, 0), (ids[1], None, None, 6, 0),
+                (ids[2], "Gone", "a", 7, 1)])
+        connection.close()
+        return source, ids
+
+    def test_offline_inventory_equals_the_guest_helper_and_writes_nothing(self):
+        """The same made-up database must give the same list on both routes."""
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            home, work = Path(tmp) / "home", Path(tmp) / "work"
+            work.mkdir()
+            source, ids = self._offline_source(home)
+            before = {path: path.stat().st_mtime_ns for path in source.rglob("*")}
+            offline = ie.offline_inventory(source)
+            self.assertEqual({path: path.stat().st_mtime_ns for path in source.rglob("*")}, before)
+
+            def guest(_args, _timeout=180):
+                return subprocess.run([sys.executable, str(work / "inventory.py")],
+                                      env={**os.environ, "HOME": str(home)}, check=True,
+                                      capture_output=True, text=True).stdout
+
+            with patch.object(ie, "execute", side_effect=guest), \
+                 patch.object(ie, "upload"), patch.object(ie, "transport", return_value=[]):
+                self.assertEqual(offline, ie.inventory(work))
+            self.assertEqual(offline[ids[0]]["folder"], "Outer/Inner")
+            self.assertEqual(list(ie.offline_inventory(source, ids[1])), [ids[1]])
+            (source / "Storage.sqlite-wal").write_bytes(b"pending")
+            with self.assertRaisesRegex(ValueError, "unsaved changes"):
+                ie.offline_inventory(source)
+
+    def test_offline_copy_refuses_ids_that_leave_the_notes_folder(self):
+        """A damaged database row must not copy data from outside wdoc/."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source, ids = self._offline_source(root / "home")
+            (source / "private").mkdir()
+            (source / "private/secret.txt").write_text("outside")
+            for bad in ("..", "../private", str(source / "private"), "", f"{ids[0]}/media"):
+                with self.subTest(uuid=bad):
+                    staging = root / "staging"
+                    with self.assertRaisesRegex(ValueError, "invalid note id"):
+                        ie._stage_offline(source, bad, staging)
+                    self.assertFalse(staging.exists())
+
+    def test_offline_export_copies_the_note_and_never_contacts_the_vm(self):
+        staged = []
+
+        def refuse(source, work, **_kwargs):
+            staged.append(sorted(path.name for path in Path(source).rglob("*") if path.is_file()))
+            (Path(source) / "note.note").write_bytes(b"scratch only")
+            raise ValueError("stop here")
+
+        vm = AssertionError("the VM must not be contacted")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source, ids = self._offline_source(root / "home")
+            shutil.rmtree(source / "wdoc" / ids[1])
+            original = (source / "wdoc" / ids[0] / "note.note").read_bytes()
+            with patch.dict(os.environ, {"SN_EXPORT_WORK": str(root / "temp/export")}), \
+                 patch.multiple(ie, HIST=root / "hist", STATE=root / "state.sqlite",
+                                TRACKER=root / "none.sqlite", DEST=root / "stage",
+                                DERIVED=root / "compressed", PROJECT_ROOT=root), \
+                 patch.object(ie, "inventory", side_effect=vm), \
+                 patch.object(ie, "execute", side_effect=vm), \
+                 patch.object(ie, "transport", side_effect=vm), \
+                 patch("derive_corpus.guard"), \
+                 patch("page_delta.compile_note", side_effect=refuse):
+                self.assertEqual(ie.run(None, False, offline=source), 2)
+            report = json.loads((root / "hist/incremental_report.json").read_text())
+            self.assertEqual((source / "wdoc" / ids[0] / "note.note").read_bytes(), original)
+        self.assertEqual(staged, [["a.dat", "note.note"]])
+        reasons = {item["uuid"]: item["reason"] for item in report["failed"]}
+        self.assertEqual(reasons[ids[0]], "stop here")
+        self.assertIn("not in the offline source", reasons[ids[1]])
+
     def test_inventory_filters_one_uuid_and_rejects_bad_filter(self):
         uuid = "c8860b15-10b6-5391-0000-0196be0869de"
         payload = json.dumps([{"uuid": uuid, "title": "t", "folder": "F",

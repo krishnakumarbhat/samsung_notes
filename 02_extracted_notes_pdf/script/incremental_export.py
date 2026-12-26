@@ -270,6 +270,61 @@ print(json.dumps(items,ensure_ascii=True))
     return {r["uuid"]: r for r in json.loads(line)}
 
 
+def offline_inventory(source: Path, uuid: str | None = None) -> dict:
+    """Read the note list from an extracted copy of the guest's LocalState folder.
+
+    ``source`` holds ``Storage.sqlite`` and ``wdoc/``, copied from the disk of a
+    switched-off VM. The database is opened immutable, so not even a lock or
+    journal file is created beside it. The rows equal those of ``inventory``.
+    """
+    database = Path(source).resolve() / "Storage.sqlite"
+    if not database.is_file():
+        raise ValueError("offline source has no Storage.sqlite")
+    journal = database.with_name("Storage.sqlite-wal")
+    if journal.is_file() and journal.stat().st_size:
+        raise ValueError("offline source has unsaved changes (Storage.sqlite-wal is not "
+                         "empty); shut the VM down cleanly and extract it again")
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        folders = {row[0]: (row[1], row[2]) for row in connection.execute(
+            "SELECT UUID,ParentUUID,DisplayName FROM CategoryTreeDB WHERE IsDeleted=0")}
+        rows = connection.execute(
+            "SELECT UUID,Title,CategoryUUID,LastModifiedAt FROM NoteDB WHERE DeletedStatus=0"
+        ).fetchall()
+    finally:
+        connection.close()
+    notes = {}
+    for note_uuid, title, category, modified in rows:
+        if uuid is not None and note_uuid != uuid:
+            continue
+        names: list[str] = []
+        seen = set()
+        while category in folders and category not in seen:
+            seen.add(category)
+            category, name = folders[category]
+            if name and name != "Folders":
+                names.append(name)
+        payload = database.parent / "wdoc" / note_uuid if _valid_uuid(note_uuid) else None
+        size = (sum(path.stat().st_size for path in payload.rglob("*") if path.is_file())
+                if payload and payload.is_dir() else 0)
+        notes[note_uuid] = {"uuid": note_uuid, "title": title or "Untitled",
+                            "folder": "/".join(reversed(names)), "modified": int(modified),
+                            "payload_bytes": size}
+    return notes
+
+
+def _stage_offline(source: Path, uuid: str, staging: Path) -> None:
+    """Copy one extracted note into scratch; the source itself is only read."""
+    if not _valid_uuid(uuid):
+        raise ValueError("invalid note id in the offline source; refused")
+    payload = Path(source).resolve() / "wdoc" / uuid
+    if not payload.is_dir():
+        raise RuntimeError("note is not in the offline source; extract its wdoc folder first")
+    if any(path.is_symlink() for path in (payload, *payload.rglob("*"))):
+        raise RuntimeError("offline source contains a symbolic link; refused")
+    shutil.copytree(payload, staging, dirs_exist_ok=True)
+
+
 def safe_component(value: str) -> str:
     """Sanitize filesystem components including traversal and duplicate titles."""
     value = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", value).strip().strip(".")
@@ -1086,7 +1141,7 @@ def _plan_batch(state: sqlite3.Connection, live: dict, dry_run: bool,
 
 
 def _export_note(state: sqlite3.Connection, work: Path, note: dict,
-                 dry_run: bool, report: dict) -> str:
+                 dry_run: bool, report: dict, offline: Path | None = None) -> str:
     """Stage, render, derive and publish one note; always clear its scratch."""
     u = note["uuid"]
     print(f"EXPORT {note['folder']}/{note['title']} ({u})", flush=True)
@@ -1151,8 +1206,11 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
         before = note
         staging.mkdir(parents=True, exist_ok=True)
         note_work.mkdir(parents=True, exist_ok=False)
-        remote = f"notes@127.0.0.1:{GUEST}/wdoc/{u}"
-        execute(transport("scp") + ["-r", remote, str(DEST)], 600)
+        if offline is not None:
+            _stage_offline(offline, u, staging)
+        else:
+            remote = f"notes@127.0.0.1:{GUEST}/wdoc/{u}"
+            execute(transport("scp") + ["-r", remote, str(DEST)], 600)
         from page_delta import NoteRejected, compile_note
         from derive_corpus import derive_file, page_ocr_hook, verify_pair
 
@@ -1177,7 +1235,8 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
                                                searchable_hook=page_ocr_hook,
                                                before_ocr=check_canvas)
         judging = False
-        after = inventory(work, u, upload_helper=False).get(u)
+        after = (inventory(work, u, upload_helper=False) if offline is None
+                 else offline_inventory(offline, u)).get(u)
         if after != before:
             raise RuntimeError("source changed during export; deferred, old PDF retained")
         cached = note_work / "page-delta-searchable.pdf"
@@ -1286,7 +1345,7 @@ def _export_note(state: sqlite3.Connection, work: Path, note: dict,
 
 
 def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
-        *, retry_failed: bool = False) -> int:
+        *, retry_failed: bool = False, offline: Path | None = None) -> int:
     """Export every active note from the authoritative VM inventory.
 
     The inventory is re-read after each batch: notes that sync into the VM
@@ -1295,7 +1354,8 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
     only through a verified, still-current empty-source record, or postpone one
     that already failed with the same bytes and tools. Postponed notes are
     listed as ``skipped_failed`` and keep the exit code at 2; ``retry_failed``
-    or naming a note in ``uuids`` tries them again.
+    or naming a note in ``uuids`` tries them again. With ``offline`` the notes
+    come from an extracted, read-only copy and the VM is never contacted.
     """
     if not dry_run:
         HIST.mkdir(exist_ok=True)
@@ -1333,7 +1393,7 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
             # --limit is an explicit partial-run knob: do not silently
             # process more notes in an automatic follow-up pass.
             max_passes = 1 if limit else SYNC_RECHECK_PASSES
-            live = inventory(work)
+            live = inventory(work) if offline is None else offline_inventory(offline)
             initial_active = len(live)
             report["initial_active"] = initial_active
             if not dry_run:
@@ -1371,7 +1431,7 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
                 print(f"Active={len(live)} changed/new/missing={len(planned)}{suffix}",
                       flush=True)
                 for note in planned:
-                    outcome = _export_note(state, work, note, dry_run, report)
+                    outcome = _export_note(state, work, note, dry_run, report, offline)
                     if outcome in ("ok", "reused", "empty"):
                         # A note deferred by a mid-run source change is not a
                         # final failure once a later pass publishes its current
@@ -1381,7 +1441,8 @@ def run(limit: int | None, dry_run: bool, uuids: list[str] | None = None,
                 # changed or added notes while this batch was rendering. A
                 # failed recheck is recorded below and forces a nonzero exit.
                 try:
-                    latest = inventory(work, upload_helper=False)
+                    latest = (inventory(work, upload_helper=False) if offline is None
+                              else offline_inventory(offline))
                 except Exception as error:
                     # Never report success when the authoritative snapshot
                     # could not be refreshed: the active set is now unknown.
@@ -1732,6 +1793,8 @@ if __name__ == "__main__":
                     help="only export this changed/new note UUID; repeatable for samples")
     ap.add_argument("--retry-failed", action="store_true",
                     help="also try notes that already failed with the same content and tools")
+    ap.add_argument("--offline-source", type=Path, metavar="DIR",
+                    help="read Storage.sqlite and wdoc/ from this extracted copy, not from the VM")
     ap.add_argument("--full-check", action="store_true",
                     help="forget stored PDF checks first and decode every PDF again")
     ap.add_argument("--postprocess", action="store_true",
@@ -1759,4 +1822,4 @@ if __name__ == "__main__":
     if args.mirror:
         raise SystemExit(0 if refresh_mirror() else 1)
     raise SystemExit(run(args.limit, args.dry_run, args.uuids,
-                         retry_failed=args.retry_failed))
+                         retry_failed=args.retry_failed, offline=args.offline_source))
